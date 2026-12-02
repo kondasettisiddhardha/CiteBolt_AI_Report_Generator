@@ -427,6 +427,10 @@ BANNED_COLLEGE_CLAIM_PATTERNS: list[str] = [
     r"\breliable\s+end-to-end\s+operation\b",
     r"\bcorrect\s+citation\s+handling\b",
     r"\brobust\s+pause[\s/-]*resume\b",
+    r"\bdrastically\b",
+    r"\bguarantees\b",
+    r"\bfully\s+autonomous\b",
+    r"\bensuring\s+reliable\b",
 ]
 
 
@@ -2282,9 +2286,18 @@ Deployment challenges primarily center on managing external API rate limits and 
     if duration_blank and any(k in norm_sec for k in ["6.7", "6.9", "timeline", "effort estimation"]):
         return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
-    # Section 8.7: defect tracking (Item 4)
-    if any(k in norm_sec for k in ["8.7", "defect tracking", "bug tracking", "maintenance"]):
-        if not explicit_preset and "jira" not in facts_lower and "bug tracking" not in facts_lower and "defect" not in facts_lower:
+    # Section 8.7: defect tracking (Item 4) — no bug filing or failure tickets unless explicitly supplied
+    if any(k in norm_sec for k in ["8.7", "defect tracking", "bug tracking", "bug reporting", "maintenance"]):
+        if "jira" not in facts_lower and "bug tracking" not in facts_lower and "defect" not in facts_lower:
+            return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
+
+    # Section 8.9: Security Testing — no malicious-input, token-tampering, or replay tests unless supplied
+    if re.search(r"^8\.9\b", sec_title) or (actual_ch_num == 8 and "security testing" in norm_sec):
+        has_security_tests = any(
+            k in pos_low
+            for k in ("malicious input", "malicious-input", "token tampering", "token-tampering", "replay test", "penetration test", "security testing:")
+        )
+        if is_citebolt and not has_security_tests:
             return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
     # Section 9.6: comparison with existing systems
@@ -2540,6 +2553,50 @@ Deployment challenges primarily center on managing external API rate limits and 
                     first_dropped = True
                 continue
 
+            # Section 4.8: never say all API endpoints enforce JWT
+            if re.search(r"^4\.8\b", sec_title) or (actual_ch_num == 4 and "security" in norm_sec):
+                if re.search(
+                    r"\b(?:all|every)\s+(?:api\s+)?(?:endpoints?|routes?)\s+(?:enforce|require|use|validate)\s+(?:jwt|authentication|auth)\b",
+                    s_low,
+                ):
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: 4.8 overbroad JWT claim)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
+
+            # Section 7.6: run actions match real endpoints (create, resume, cancel, finalise, retry); no "pause"
+            if re.search(r"^7\.6\b", sec_title) or (actual_ch_num == 7 and "business logic" in norm_sec):
+                if re.search(r"\bpaus(?:e|ed|ing)\b", s_low):
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: 7.6 unsupported pause claim)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
+
+            # Section 8.7 & 8.9 unsupported security/ticket claims
+            if re.search(r"^8\.7\b", sec_title) and re.search(r"\bfailure\s+tickets?\b|\bbug\s+filing\b", s_low):
+                logger.info("Grounding filter dropped in [%s]: %s (reason: 8.7 ungrounded bug filing claim)", sec_title, sent)
+                if sent_idx == 0:
+                    first_dropped = True
+                continue
+            if (re.search(r"^8\.9\b", sec_title) or (actual_ch_num == 8 and "security testing" in norm_sec)) and re.search(
+                r"\bmalicious[\s-]+input\b|\btoken[\s-]+tampering\b|\breplay\s+(?:tests?|attacks?)\b", s_low
+            ):
+                logger.info("Grounding filter dropped in [%s]: %s (reason: 8.9 ungrounded security test)", sec_title, sent)
+                if sent_idx == 0:
+                    first_dropped = True
+                continue
+
+            # Section 9.1: no user observations, citation-verification fidelity, or performance metrics
+            if re.search(r"^9\.1\b", sec_title) or (actual_ch_num == 9 and "introduction" in norm_sec):
+                if re.search(
+                    r"\buser\s+observations?\b|\bcitation[\s-]+(?:verification\s+)?fidelity\b|\bperformance\s+metrics?\b",
+                    s_low,
+                ):
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: 9.1 ungrounded evaluation claim)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
+
             # Core functionality claims forbidden
             if re.search(r"\bcore\s+functionality\b", s_low):
                 logger.info("Grounding filter dropped in [%s]: %s (reason: core functionality claim)", sec_title, sent)
@@ -2596,11 +2653,11 @@ Deployment challenges primarily center on managing external API rate limits and 
                     first_dropped = True
                 continue
 
-            # Remove specific test numbers from all sections except 8.5 (Item 2)
+            # Remove specific test numbers from all sections except 8.5 and 8.10 (Item 2)
             # Match number words ("fourteen", "fourty-two"...) as well as digits
             test_phrase_pattern = rf"\b{NUMBER_WORDS_RE}\s+(?:(?:automated\s+)?pytest\s+)?(?:unit\s+)?tests?\b"
             test_label = "automated pytest unit tests" if (is_citebolt or "pytest" in pos_low) else "automated unit tests"
-            if not any(k in norm_sec for k in ["8.5"]):
+            if not any(k in norm_sec for k in ["8.5", "8.10"]):
                 if re.search(test_phrase_pattern, sent, re.IGNORECASE):
                     sent = re.sub(test_phrase_pattern, test_label, sent, flags=re.IGNORECASE)
                     s_low = sent.lower()
@@ -2966,6 +3023,24 @@ Non-functional requirements for the platform emphasize local execution security,
 The low-level component design organizes the application into distinct modular tiers: FastAPI route handlers for client communication, LangGraph state graph nodes for agent coordination, SQLAlchemy models for local SQLite persistence, and React components for interface interactions. Each component communicates across well-defined interfaces to ensure modularity and maintainability."""
             return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
+    # Section 4.8: Security Design (distinguish JWT-protected endpoints from public routes)
+    if re.search(r"^4\.8\b", sec_title) or (actual_ch_num == 4 and "security" in norm_sec):
+        if is_citebolt and (explicit_preset or not has_body_text or words_remaining < min_words):
+            if not has_body_text or words_remaining < min_words or (
+                "/api/health" not in result and "/api/auth/request-otp" not in result
+            ):
+                return f"""{heading_prefix} {sec_title}
+
+Protected application endpoints enforce authentication via httpOnly JWT session cookies issued after email OTP verification. The public routes `/api/health`, `/api/auth/request-otp`, `/api/auth/verify-otp`, `/api/contact`, and `/api/config` are accessible without an authenticated session."""
+
+    # Section 7.6: Business Logic (real run lifecycle endpoints only; no "pause")
+    if re.search(r"^7\.6\b", sec_title) or (actual_ch_num == 7 and "business logic" in norm_sec):
+        if is_citebolt and (not has_body_text or words_remaining < min_words or explicit_preset):
+            if not has_body_text or words_remaining < min_words or "/api/runs/" not in result:
+                return f"""{heading_prefix} {sec_title}
+
+Business logic coordinates email OTP login, daily run quotas, and run lifecycle actions through FastAPI endpoints: create (`POST /api/research`), resume (`POST /api/runs/{{run_id}}/resume`), cancel (`POST /api/runs/{{run_id}}/cancel`), finalise (`POST /api/runs/{{run_id}}/finalise`), and retry (`POST /api/runs/{{run_id}}/retry`)."""
+
     # Section 5.5: Third-party Services / External Integrations (Item 2)
     if re.search(r"^5\.5\b", sec_title) or (actual_ch_num == 5 and any(k in norm_sec for k in ["third", "service", "external", "integration"])):
         if not has_body_text or words_remaining < min_words:
@@ -3041,23 +3116,20 @@ The verification suite comprises {cnt} automated pytest unit tests executed with
 The test plan covers executing automated pytest unit tests with mocked LLM and search responses before finalizing updates, validating section grounding, deterministic formatting, and export output quality."""
             return f"{heading_prefix} {sec_title}\n\n[Add your test plan here.]"
 
-    if re.search(r"^8\.7\b", sec_title) and explicit_preset:
-        if not has_body_text or words_remaining < min_words:
-            return f"""{heading_prefix} {sec_title}
-
-Defects and execution failures are diagnosed using pytest assertion tracebacks during test runs and persisted runtime failure details in the SQLite `runs` table when background execution halts."""
-
-    if re.search(r"^8\.8\b", sec_title) and explicit_preset:
+    if re.search(r"^8\.8\b", sec_title) and explicit_preset and "summary" not in norm_sec:
         if not has_body_text or words_remaining < min_words:
             return f"""{heading_prefix} {sec_title}
 
 Automated pytest unit tests evaluate pipeline behavior under mocked rate-limit and token-limit conditions to verify fallback handling without executing live load benchmarks."""
 
-    if re.search(r"^8\.9\b", sec_title) and explicit_preset:
+    # Section 9.1: Introduction — no user observations, citation-verification fidelity, or performance metrics
+    if re.search(r"^9\.1\b", sec_title) or (actual_ch_num == 9 and "introduction" in norm_sec):
         if not has_body_text or words_remaining < min_words:
-            return f"""{heading_prefix} {sec_title}
+            if is_citebolt:
+                return f"""{heading_prefix} {sec_title}
 
-Security verification in the automated pytest unit test suite checks input length validation, safe error handling, and grounding filters using mocked external responses."""
+This chapter presents the generated report outputs, system limitations, and technical discussion for CiteBolt."""
+            return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
     # Section 9.4: User Feedback fallback (Item 1 & Item 4)
     if any(k in norm_sec for k in ["9.4", "user feedback"]):
@@ -3125,8 +3197,12 @@ The CiteBolt system is deployed locally on a single machine utilizing a FastAPI 
 
     # Summary sections (Item 5): Each chapter summary must describe its own chapter; if it cannot, use placeholder
     if "summary" in norm_sec and not any(k in norm_sec for k in ["executive summary", "abstract"]):
+        if is_citebolt and (re.search(r"^8\.10\b", sec_title) or (actual_ch_num == 8 and (explicit_preset or not has_body_text or words_remaining < 10))):
+            cnt = get_verified_test_count()
+            return f"{heading_prefix} {sec_title}\n\nThis chapter summarized the software testing strategy and {cnt} automated pytest unit tests executed with mocked LLM and search responses."
         if not has_body_text or words_remaining < 10:
             if is_citebolt:
+                cnt = get_verified_test_count()
                 chapter_summaries = {
                     1: "This chapter presented the foundational overview of the project, including the domain background, core objectives, scope boundaries, and document structure.",
                     3: "This chapter detailed the software requirements specification, establishing functional interface expectations, user characteristics, and non-functional performance constraints.",
@@ -3134,7 +3210,7 @@ The CiteBolt system is deployed locally on a single machine utilizing a FastAPI 
                     5: "This chapter specified the technical stack, encompassing backend FastAPI services, Vite React frontend tooling, local SQLite persistence, and third-party integrations.",
                     6: "This chapter described project planning, scheduling timelines, work breakdown structures, and student development responsibilities.",
                     7: "This chapter reviewed the software implementation, detailing the authentication module, multi-agent pipeline orchestration, and verified database tables.",
-                    8: "This chapter documented the testing strategy, automated unit test verification, and quality standards established for report generation.",
+                    8: f"This chapter summarized the software testing strategy and {cnt} automated pytest unit tests executed with mocked LLM and search responses.",
                     9: "This chapter evaluated the system results, discussing output generation characteristics and execution observations.",
                     10: "This chapter summarized deployment procedures, installation processes, SQLite backup routines, and local operational constraints.",
                 }
@@ -4522,6 +4598,11 @@ The CiteBolt system is deployed locally on a single machine utilizing a FastAPI 
 
             if actual_ch_num == 4 and (re.search(r"^4\.5\b", sec_title) or "uml" in norm_sec):
                 rules.append("- UML DIAGRAMS (CRITICAL): Never output writer instructions like 'Use a simple class diagram...'. Either emit a clean '[Insert diagram here: Fig. 4.N - Description]' marker or '[Add your UML Diagrams here.]'.")
+            if actual_ch_num == 4 and (re.search(r"^4\.8\b", sec_title) or "security" in norm_sec) and is_cb_project:
+                rules.append("- SECTION 4.8 SECURITY DESIGN (CRITICAL): Protected routes enforce httpOnly JWT cookies; NEVER say all API endpoints enforce JWT. Public routes are /api/health, /api/auth/request-otp, /api/auth/verify-otp, /api/contact, and /api/config.")
+
+            if actual_ch_num == 7 and (re.search(r"^7\.6\b", sec_title) or "business logic" in norm_sec) and is_cb_project:
+                rules.append("- SECTION 7.6 BUSINESS LOGIC (CRITICAL): State only real run action endpoints: create (POST /api/research), resume (/resume), cancel (/cancel), finalise (/finalise), and retry (/retry). Never claim 'pause'.")
 
             is_lit_survey = any(k in ch_title.lower() for k in ["literature", "survey", "related work"]) or any(k in norm_sec for k in ["literature", "survey", "related work", "gaps", "prior work"])
             has_related_work_facts = bool((front_matter or {}).get("relatedWork", "").strip())
@@ -4603,6 +4684,8 @@ The CiteBolt system is deployed locally on a single machine utilizing a FastAPI 
                     "  * For any measurement, test statistic, or benchmark figure not explicitly given in the facts, write '[Add your result here.]'.",
                 ])
 
+            if actual_ch_num == 9 and (re.search(r"^9\.1\b", sec_title) or "introduction" in norm_sec):
+                rules.append("- SECTION 9.1 INTRODUCTION (CRITICAL): Do NOT claim user observations, citation-verification fidelity, or performance metrics.")
             if actual_ch_num == 9 and ("9.4" in sec_title or "user feedback" in norm_sec or "survey" in norm_sec):
                 rules.append("- USER FEEDBACK (CRITICAL): If user feedback or survey results are not in the Project Facts, write ONLY: '[Add your user feedback results here.]'. Do NOT invent survey questions, respondent counts, or satisfaction scores.")
 

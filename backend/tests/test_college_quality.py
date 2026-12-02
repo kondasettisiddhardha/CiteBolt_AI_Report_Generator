@@ -3495,8 +3495,10 @@ Numbered deployment steps:
                 {"level": 2, "title": "1.5 Scope of the System", "target_words": 150},
                 {"level": 1, "title": "Chapter 4 System Design"},
                 {"level": 2, "title": "4.6 Data Design", "target_words": 200},
+                {"level": 2, "title": "4.8 Security Design", "target_words": 100},
                 {"level": 1, "title": "Chapter 7 Software Implementation"},
                 {"level": 2, "title": "7.3 Database Design (Data Dictionary)", "target_words": 250},
+                {"level": 2, "title": "7.6 Business Logic", "target_words": 200},
                 {"level": 1, "title": "Chapter 8 Software Testing"},
                 {"level": 2, "title": "8.1 Introduction", "target_words": 100},
                 {"level": 2, "title": "8.2 Testing Objectives", "target_words": 150},
@@ -3508,6 +3510,8 @@ Numbered deployment steps:
                 {"level": 2, "title": "8.8 Performance Testing", "target_words": 100},
                 {"level": 2, "title": "8.9 Security Testing", "target_words": 100},
                 {"level": 2, "title": "8.10 Summary", "target_words": 50},
+                {"level": 1, "title": "Chapter 9 Result and Discussion"},
+                {"level": 2, "title": "9.1 Introduction", "target_words": 100},
                 {"level": 1, "title": "Chapter 10 Deployment and Maintenance"},
                 {"level": 2, "title": "10.3 Installation Process", "target_words": 150},
                 {"level": 2, "title": "10.5 Maintenance", "target_words": 150},
@@ -3616,22 +3620,161 @@ Numbered deployment steps:
         self.assertIn("npm run dev", sec_103)
         self.assertNotIn("cd frontend", sec_103)
 
-        # 4.6, 1.4, and 10.5-10.8 are grounded CiteBolt sections (not placeholders)
-        for hdr in ["4.6", "1.4", "10.5", "10.6", "10.7", "10.8"]:
-            m_sec = re.search(rf"##\s*{re.escape(hdr)}\b.*?(?=\n#\s|\n##\s|\Z)", report, re.DOTALL)
+        # 4.6, 4.8, 7.6, 9.1, 1.4, and 10.5-10.8 are grounded CiteBolt sections (not placeholders)
+        for hdr in ["4.6", "4.8", "7.6", "9.1", "1.4", "10.5", "10.6", "10.7", "10.8"]:
+            m_sec = re.search(rf"#{{2,3}}\s*{re.escape(hdr)}\b.*?(?=\n#\s|\n#{{2,3}}\s|\Z)", report, re.DOTALL)
             self.assertIsNotNone(m_sec, f"Section {hdr} missing")
             self.assertNotIn("[Add your ", m_sec.group(0), f"Section {hdr} should not be a placeholder")
 
-        # Chapter 8 is NOT placeholders and 8.5 uses get_verified_test_count()
+        # Chapter 8: 8.1-8.6, 8.8, 8.10 are grounded; 8.7 & 8.9 are placeholders
         m_ch8 = re.search(r"#\s*Chapter\s*8\b.*?(?=\n#\s*Chapter\s|\Z)", report, re.DOTALL)
         self.assertIsNotNone(m_ch8, "Chapter 8 missing from generated report")
         ch8_text = m_ch8.group(0)
-        self.assertNotIn("[Add your ", ch8_text)
+        for non_ph in ["8.1", "8.2", "8.3", "8.4", "8.5", "8.6", "8.8", "8.10"]:
+            m_sub = re.search(rf"#{{2,3}}\s*{re.escape(non_ph)}\b.*?(?=\n#{{2,3}}\s|\Z)", ch8_text, re.DOTALL)
+            self.assertIsNotNone(m_sub, f"Section {non_ph} missing")
+            self.assertNotIn("[Add your ", m_sub.group(0), f"Section {non_ph} should not be placeholder")
+        for ph_sec in ["8.7", "8.9"]:
+            m_sub = re.search(rf"#{{2,3}}\s*{re.escape(ph_sec)}\b.*?(?=\n#{{2,3}}\s|\Z)", ch8_text, re.DOTALL)
+            self.assertIsNotNone(m_sub, f"Section {ph_sec} missing")
+            self.assertIn("[Add your ", m_sub.group(0), f"Section {ph_sec} must fall back to placeholder")
         expected_cnt = get_verified_test_count()
         self.assertIn(f"{expected_cnt} automated pytest unit tests", ch8_text)
 
         # Invented filler must not appear
-        for banned in ["design sketches", "single-student resource", "minimizing human error", "phishing"]:
+        for banned in [
+            "design sketches",
+            "single-student resource",
+            "minimizing human error",
+            "phishing",
+            "drastically",
+            "guarantees",
+            "fully autonomous",
+            "ensuring reliable",
+        ]:
+            self.assertNotIn(banned, report.lower())
+
+    def test_citebolt_preset_grounding_items_1_to_6(self):
+        """Regression test (fake LLM) for 4.8 public routes, 8.7/8.9 placeholders, 8.10 summary, 9.1, 7.6 actions, and banned words."""
+        from app.agents.section_engine import get_verified_test_count
+
+        fm = {
+            "projectTitle": "CiteBolt",
+            "technologies": "FastAPI, React, Vite, Tailwind CSS, SQLite, SQLAlchemy, LangGraph, pytest",
+            "databaseTables": "users, otp_codes, runs, templates, user_settings, contact_messages",
+            "mainEndpoints": "GET /api/health, POST /api/auth/request-otp, POST /api/auth/verify-otp, POST /api/research, POST /api/runs/{run_id}/resume, POST /api/runs/{run_id}/cancel, POST /api/runs/{run_id}/finalise, POST /api/runs/{run_id}/retry, POST /api/contact, GET /api/config",
+            "tests": "automated pytest unit tests with mocked LLM and search responses",
+            "installCommands": "python -m venv .venv\n.venv\\Scripts\\activate\npip install -r backend\\requirements.txt\ncd backend\nuvicorn app.main:app --host 127.0.0.1 --port 8001\n# In a second terminal, from the project root:\nnpm install\nnpm run dev",
+            "useCiteboltPreset": True,
+        }
+        outline = [
+            {"level": 1, "title": "Chapter 4 System Design"},
+            {"level": 2, "title": "4.8 Security Design", "target_words": 100},
+            {"level": 1, "title": "Chapter 7 Software Implementation"},
+            {"level": 2, "title": "7.6 Business Logic", "target_words": 150},
+            {"level": 1, "title": "Chapter 8 Software Testing"},
+            {"level": 2, "title": "8.5 Test Cases", "target_words": 150},
+            {"level": 2, "title": "8.7 Bug Tracking and Reporting", "target_words": 100},
+            {"level": 2, "title": "8.9 Security Testing", "target_words": 100},
+            {"level": 2, "title": "8.10 Summary", "target_words": 50},
+            {"level": 1, "title": "Chapter 9 Result and Discussion"},
+            {"level": 2, "title": "9.1 Introduction", "target_words": 100},
+        ]
+
+        def fake_llm(prompt, *args, **kwargs):
+            p = str(prompt).lower()
+            if "4.8" in p:
+                return (
+                    "All API endpoints enforce JWT cookies. This drastically guarantees security in a fully autonomous system ensuring reliable delivery.",
+                    {"input_tokens": 5, "output_tokens": 10},
+                )
+            if "7.6" in p:
+                return (
+                    "Users can pause and resume runs through `/api/runs/{run_id}/pause`.",
+                    {"input_tokens": 5, "output_tokens": 10},
+                )
+            if "8.5" in p:
+                return (
+                    "The suite runs 14 unit tests using mocked LLM responses.",
+                    {"input_tokens": 5, "output_tokens": 10},
+                )
+            if "8.7" in p:
+                return (
+                    "Failure tickets are created via a structured bug filing process.",
+                    {"input_tokens": 5, "output_tokens": 10},
+                )
+            if "8.9" in p:
+                return (
+                    "Security tests run malicious-input payloads, token-tampering checks, and replay tests.",
+                    {"input_tokens": 5, "output_tokens": 10},
+                )
+            if "8.10" in p:
+                return (
+                    "Chapter summary 14 automated unit tests automated pytest garbled.",
+                    {"input_tokens": 5, "output_tokens": 10},
+                )
+            if "9.1" in p:
+                return (
+                    "This chapter discusses user observations, citation-verification fidelity, and performance metrics. "
+                    "CiteBolt offers a fully autonomous workflow ensuring reliable output.",
+                    {"input_tokens": 5, "output_tokens": 15},
+                )
+            return ("CiteBolt runs locally with FastAPI and SQLite.", {"input_tokens": 5, "output_tokens": 5})
+
+        state = {
+            "topic": "CiteBolt",
+            "context": "FastAPI, LangGraph, React, SQLite.",
+            "report_type": "template",
+            "outline": outline,
+            "front_matter": fm,
+        }
+
+        with patch.object(section_engine, "_collect_sources", return_value=[]), patch.object(
+            section_engine, "generate_text", side_effect=fake_llm
+        ):
+            res = section_engine.run_section_pipeline(state, lambda ev: None, lambda: False)
+
+        report = res.get("report", "")
+        cnt = get_verified_test_count()
+
+        # 1. 4.8 names public routes and does not claim all API endpoints enforce JWT
+        sec_48 = re.search(r"##\s*4\.8\b.*?(?=\n#\s|\n##\s|\Z)", report, re.DOTALL).group(0)
+        self.assertNotIn("all api endpoints enforce jwt", sec_48.lower())
+        for route in ["/api/health", "/api/auth/request-otp", "/api/auth/verify-otp", "/api/contact", "/api/config"]:
+            self.assertIn(route, sec_48)
+
+        # 2. 8.7 & 8.9 fall back to placeholders without failure tickets / malicious-input / token-tampering / replay
+        sec_87 = re.search(r"##\s*8\.7\b.*?(?=\n#\s|\n##\s|\Z)", report, re.DOTALL).group(0)
+        self.assertIn("[Add your ", sec_87)
+        self.assertNotIn("failure ticket", sec_87.lower())
+        self.assertNotIn("bug filing", sec_87.lower())
+
+        sec_89 = re.search(r"##\s*8\.9\b.*?(?=\n#\s|\n##\s|\Z)", report, re.DOTALL).group(0)
+        self.assertIn("[Add your ", sec_89)
+        self.assertNotIn("malicious", sec_89.lower())
+        self.assertNotIn("token-tampering", sec_89.lower())
+        self.assertNotIn("replay", sec_89.lower())
+
+        # 3. 8.10 is a clean grammatical sentence using verified test count
+        sec_810 = re.search(r"##\s*8\.10\b.*?(?=\n#\s|\n##\s|\Z)", report, re.DOTALL).group(0)
+        self.assertIn(f"{cnt} automated pytest unit tests", sec_810)
+        self.assertIn("This chapter summarized the software testing strategy", sec_810)
+        self.assertNotIn("garbled", sec_810.lower())
+
+        # 4. 9.1 makes no claims about user observations, citation-verification fidelity, or performance metrics
+        sec_91 = re.search(r"##\s*9\.1\b.*?(?=\n#\s|\n##\s|\Z)", report, re.DOTALL).group(0)
+        self.assertNotIn("user observation", sec_91.lower())
+        self.assertNotIn("fidelity", sec_91.lower())
+        self.assertNotIn("performance metric", sec_91.lower())
+
+        # 5. 7.6 matches real run actions and has no "pause"
+        sec_76 = re.search(r"##\s*7\.6\b.*?(?=\n#\s|\n##\s|\Z)", report, re.DOTALL).group(0)
+        self.assertNotIn("pause", sec_76.lower())
+        for act in ["create", "resume", "cancel", "finalise", "retry"]:
+            self.assertIn(act, sec_76.lower())
+
+        # 6. Banned promotional/absolutist terms dropped everywhere
+        for banned in ["drastically", "guarantees", "fully autonomous", "ensuring reliable"]:
             self.assertNotIn(banned, report.lower())
 
 
