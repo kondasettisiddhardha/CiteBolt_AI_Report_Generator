@@ -38,6 +38,49 @@ class AuthenticationError(Exception):
         self.message = message
 
 
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    """Return exc and its chained causes/contexts without cycles."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return chain
+
+
+def _get_exception_status_code(exc: BaseException) -> int | None:
+    """Return HTTP status code from exc, exc.response, or chained causes."""
+    for item in _iter_exception_chain(exc):
+        status = getattr(item, "status_code", None)
+        if isinstance(status, int):
+            return status
+        resp = getattr(item, "response", None)
+        if resp is not None:
+            resp_status = getattr(resp, "status_code", None)
+            if isinstance(resp_status, int):
+                return resp_status
+    return None
+
+
+def _has_sdk_exception(exc: BaseException, attr_name: str) -> bool:
+    """Check whether exc (or its cause chain) is an instance of groq.<attr_name> or openai.<attr_name>."""
+    sdk_types: list[type[BaseException]] = []
+    for mod_name in ("groq", "openai"):
+        try:
+            mod = __import__(mod_name)
+            cls = getattr(mod, attr_name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                sdk_types.append(cls)
+        except Exception:
+            pass
+    if not sdk_types:
+        return False
+    types_tuple = tuple(sdk_types)
+    return any(isinstance(item, types_tuple) for item in _iter_exception_chain(exc))
+
+
 def is_daily_limit_error(err_str: str) -> bool:
     """Distinguish per-minute (TPM/RPM) 429s from per-day (TPD/RPD) 429s."""
     lower = err_str.lower()
@@ -157,25 +200,26 @@ def generate_text(
             last_err = exc
             err_str = str(exc)
             err_lower = err_str.lower()
+            status_code = _get_exception_status_code(exc)
+            is_rate_limit = status_code == 429 or _has_sdk_exception(exc, "RateLimitError")
 
-            # Fast-abort on HTTP 401 / invalid API key
-            if (
-                "401" in err_str
-                or "invalid_api_key" in err_lower
-                or "invalid api key" in err_lower
-                or "unauthorized" in err_lower
-            ):
+            # Fast-abort ONLY on real HTTP 401 status or Groq/OpenAI AuthenticationError (never on 429 or message digits)
+            if not is_rate_limit and (status_code == 401 or _has_sdk_exception(exc, "AuthenticationError")):
                 raise AuthenticationError(
                     f"Invalid Groq API key (HTTP 401). Please check GROQ_API_KEY in backend/.env: {err_str}"
                 ) from exc
 
             # Check for non-existent or inaccessible model (404)
-            if "404" in err_str or "does not exist" in err_lower:
+            if not is_rate_limit and (
+                status_code == 404
+                or _has_sdk_exception(exc, "NotFoundError")
+                or "does not exist" in err_lower
+            ):
                 raise ModelNotFoundError(
                     message=f"Model {chosen_model} not found or no access: {err_str}",
                     model=chosen_model,
                 ) from exc
-            
+
             # Check for per-day limits (TPD/RPD)
             if is_daily_limit_error(err_str):
                 # Extract wait time if mentioned
@@ -188,7 +232,7 @@ def generate_text(
                     retry_after=wait_str,
                 ) from exc
 
-            is_429 = "429" in err_lower or "rate limit" in err_lower or "rate_limit" in err_lower
+            is_429 = is_rate_limit or "rate limit" in err_lower or "rate_limit" in err_lower
             wait_sec = min(35.0, 3.0 * (1.8 ** (attempt - 1)))
             match_sec = re.search(r"try again in ([0-9.]+)s", err_str, re.IGNORECASE)
             if match_sec:

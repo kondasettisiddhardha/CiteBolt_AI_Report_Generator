@@ -2385,19 +2385,126 @@ Numbered deployment steps:
         self.assertNotIn("Fig. 9.1", sec_9_4_fig)
 
     def test_regression_http_401_fast_abort(self):
-        """Test that HTTP 401 / invalid_api_key immediately raises AuthenticationError without retry loop."""
+        """Test that real HTTP 401 status or Groq/OpenAI AuthenticationError immediately aborts without retry loop."""
+        import groq
+        import httpx
+        from types import SimpleNamespace
         from app.llm import AuthenticationError, generate_text
 
-        with patch("app.llm.get_llm") as mock_get_llm:
+        class FakeStatusError(Exception):
+            def __init__(self, msg: str, status_code: int | None = None, resp_status: int | None = None):
+                super().__init__(msg)
+                if status_code is not None:
+                    self.status_code = status_code
+                if resp_status is not None:
+                    self.response = SimpleNamespace(status_code=resp_status)
+
+        req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        resp_401 = httpx.Response(401, request=req)
+        real_401_cases = [
+            ("status_code=401", FakeStatusError("Unauthorized (invalid_api_key)", status_code=401)),
+            ("response.status_code=401", FakeStatusError("Unauthorized via response", resp_status=401)),
+            ("groq.AuthenticationError", groq.AuthenticationError("Invalid API Key", response=resp_401, body={"error": {"code": "invalid_api_key"}})),
+        ]
+
+        for label, err in real_401_cases:
+            with self.subTest(case=label):
+                with patch("app.llm.get_llm") as mock_get_llm:
+                    mock_llm = MagicMock()
+                    mock_llm.invoke.side_effect = err
+                    mock_get_llm.return_value = mock_llm
+
+                    with self.assertRaises(AuthenticationError) as ctx:
+                        generate_text("test prompt")
+                    self.assertIn("Invalid Groq API key (HTTP 401)", str(ctx.exception))
+                    self.assertEqual(mock_llm.invoke.call_count, 1)
+
+        with self.subTest(case="openai.AuthenticationError"):
+            try:
+                import openai
+            except ImportError:
+                self.skipTest("openai is not installed")
+            err = openai.AuthenticationError("Invalid API Key", response=resp_401, body={"error": {"code": "invalid_api_key"}})
+            with patch("app.llm.get_llm") as mock_get_llm:
+                mock_llm = MagicMock()
+                mock_llm.invoke.side_effect = err
+                mock_get_llm.return_value = mock_llm
+
+                with self.assertRaises(AuthenticationError) as ctx:
+                    generate_text("test prompt")
+                self.assertIn("Invalid Groq API key (HTTP 401)", str(ctx.exception))
+                self.assertEqual(mock_llm.invoke.call_count, 1)
+
+    def test_regression_429_with_7401_1401_takes_backoff_and_does_not_abort(self):
+        """A 429 rate-limit error whose message contains 'Used 7401' / 'Requested 1401' must backoff/retry, never abort as 401."""
+        import groq
+        import httpx
+        from types import SimpleNamespace
+        from app.llm import generate_text
+
+        req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        resp_429 = httpx.Response(429, request=req)
+        tpm_msg = (
+            "Error code: 429 - {'error': {'message': 'Rate limit reached for model on tokens per minute (TPM): "
+            "Limit 8000, Used 7401, Requested 1401. Please try again in 1.5s.', 'type': 'tokens'}}"
+        )
+        groq_429 = groq.RateLimitError(tpm_msg, response=resp_429, body=None)
+
+        rate_limit_notices: list[str] = []
+
+        class OkResp:
+            content = "Recovered response after TPM backoff."
+            response_metadata = {"token_usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10}, "finish_reason": "stop"}
+
+        with patch("app.llm.get_llm") as mock_get_llm, patch("app.llm.time.sleep") as mock_sleep:
             mock_llm = MagicMock()
-            mock_llm.invoke.side_effect = Exception("401 Client Error: Unauthorized for url: https://api.groq.com/openai/v1/chat/completions (invalid_api_key)")
+            mock_llm.invoke.side_effect = [groq_429, OkResp()]
             mock_get_llm.return_value = mock_llm
 
-            with self.assertRaises(AuthenticationError) as ctx:
-                generate_text("test prompt")
-            self.assertIn("Invalid Groq API key (HTTP 401)", str(ctx.exception))
-            # Verify invoke was called only once (no retries)
-            self.assertEqual(mock_llm.invoke.call_count, 1)
+            content, usage = generate_text(
+                "test prompt",
+                on_rate_limit=lambda msg, wait: rate_limit_notices.append(msg),
+            )
+            self.assertEqual(content, "Recovered response after TPM backoff.")
+            self.assertEqual(mock_llm.invoke.call_count, 2)
+            self.assertTrue(len(rate_limit_notices) == 1)
+            mock_sleep.assert_called_once()
+
+        # Also verify end-to-end run_section_pipeline does NOT abort on 429 containing 'Used 7401' / 'Requested 1401'
+        class Status429Error(Exception):
+            def __init__(self, msg: str):
+                super().__init__(msg)
+                self.status_code = 429
+                self.response = SimpleNamespace(status_code=429)
+
+        call_state = {"calls": 0}
+
+        def invoke_with_429_then_ok(_prompt):
+            call_state["calls"] += 1
+            if call_state["calls"] == 1:
+                raise Status429Error("Rate limit reached: Used 7401, Requested 1401, try again in 0.5s")
+            return OkResp()
+
+        with patch("app.llm.get_llm") as mock_get_llm, patch("app.llm.time.sleep"), patch.object(
+            section_engine, "_collect_sources", return_value=[]
+        ):
+            mock_llm = MagicMock()
+            mock_llm.invoke.side_effect = invoke_with_429_then_ok
+            mock_get_llm.return_value = mock_llm
+
+            state = {
+                "topic": "Test 429 Backoff Topic",
+                "context": "FastAPI backend with SQLite.",
+                "report_type": "template",
+                "outline": [
+                    {"level": 1, "title": "Chapter 4 System Design"},
+                    {"level": 2, "title": "4.2 System Architecture", "target_words": 60},
+                ],
+                "front_matter": {"projectTitle": "Test Project", "useCiteboltPreset": False},
+            }
+            res = section_engine.run_section_pipeline(state, lambda ev: None, lambda: False)
+            self.assertNotEqual(res.get("status"), "failed")
+            self.assertIn("4.2 System Architecture", res.get("report", ""))
 
     def test_regression_run_payload_state_recovery(self):
         """Test that _run_payload recovers completed_sections, total_sections, current_section_title, and elapsed_seconds."""
