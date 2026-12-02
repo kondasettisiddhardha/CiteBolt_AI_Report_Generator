@@ -70,7 +70,7 @@ export const CITEBOLT_PRESET_FRONT_MATTER: Partial<CollegeFrontMatter> = {
   mainEndpoints: "GET /api/health, POST /api/auth/request-otp, POST /api/auth/verify-otp, POST /api/auth/logout, GET /api/auth/me, GET /api/runs, POST /api/research, POST /api/runs/{run_id}/resume, GET /api/runs/{run_id}, PATCH /api/runs/{run_id}, DELETE /api/runs/{run_id}, DELETE /api/runs, POST /api/runs/{run_id}/cancel, POST /api/runs/{run_id}/finalize, POST /api/runs/{run_id}/finalise, POST /api/runs/{run_id}/retry, GET /api/runs/{run_id}/stream, GET /api/runs/{run_id}/export, POST /api/extract, POST /api/templates/outline, GET /api/templates, POST /api/templates, DELETE /api/templates/{template_id}, GET /api/settings, PUT /api/settings, POST /api/contact, GET /api/config",
   tests: "automated pytest unit tests with mocked LLM and search responses",
   features: "Autonomous multi-agent research pipeline (Research, Analysis, Writer), academic citation verification, local SQLite persistence, document export in PDF and DOCX",
-  installCommands: "cd backend && python -m venv .venv && .venv\\Scripts\\activate && pip install -r requirements.txt && uvicorn app.main:app --host 127.0.0.1 --port 8001 --reload\ncd frontend && npm install && npm run dev",
+  installCommands: "python -m venv .venv\n.venv\\Scripts\\activate\npip install -r backend\\requirements.txt\ncd backend\nuvicorn app.main:app --host 127.0.0.1 --port 8001\n# In a second terminal, from the project root:\nnpm install\nnpm run dev",
   useCiteboltPreset: true,
 };
 

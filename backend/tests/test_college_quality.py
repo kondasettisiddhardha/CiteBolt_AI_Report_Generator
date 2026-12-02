@@ -1933,11 +1933,16 @@ Numbered deployment steps:
         from app.agents.section_engine import build_deterministic_installation_section
         sec_103 = build_deterministic_installation_section("10.3 Installation Process")
         self.assertIn("```bash", sec_103)
+        self.assertIn("python -m venv .venv", sec_103)
+        self.assertIn(".venv\\Scripts\\activate", sec_103)
+        self.assertIn("pip install -r backend\\requirements.txt", sec_103)
         self.assertIn("cd backend", sec_103)
-        self.assertIn("uvicorn app.main:app --host 127.0.0.1 --port 8001 --reload", sec_103)
-        self.assertIn("cd frontend", sec_103)
+        self.assertIn("uvicorn app.main:app --host 127.0.0.1 --port 8001", sec_103)
+        self.assertNotIn("--reload", sec_103)
+        self.assertIn("# In a second terminal, from the project root:", sec_103)
         self.assertIn("npm install", sec_103)
         self.assertIn("npm run dev", sec_103)
+        self.assertNotIn("cd frontend", sec_103)
 
         pdf_bytes = markdown_to_pdf(f"# Report\n\n{sec_103}", title="Report", report_type="college")
         self.assertGreater(len(pdf_bytes), 2000)
@@ -2168,14 +2173,18 @@ Numbered deployment steps:
         self.assertEqual(blocks[2]["text"], "10.4 Configuration Details")
 
     def test_regression_step0_installation_lines_restored(self):
-        """Step 0: 10.3 includes backend install & run commands and frontend run commands."""
+        """Step 0: 10.3 includes backend install & run commands and root frontend run commands."""
         inst = section_engine.build_deterministic_installation_section("CiteBolt", {})
-        self.assertIn("cd backend", inst)
         self.assertIn("python -m venv .venv", inst)
-        self.assertIn("pip install -r requirements.txt", inst)
-        self.assertIn("uvicorn app.main:app --host 127.0.0.1 --port 8001 --reload", inst)
-        self.assertIn("cd frontend", inst)
+        self.assertIn(".venv\\Scripts\\activate", inst)
+        self.assertIn("pip install -r backend\\requirements.txt", inst)
+        self.assertIn("cd backend", inst)
+        self.assertIn("uvicorn app.main:app --host 127.0.0.1 --port 8001", inst)
+        self.assertNotIn("--reload", inst)
+        self.assertIn("# In a second terminal, from the project root:", inst)
+        self.assertIn("npm install", inst)
         self.assertIn("npm run dev", inst)
+        self.assertNotIn("cd frontend", inst)
 
     def test_regression_item1_table_7_1_caption_and_no_duplicate(self):
         """Item 1: Exactly one Table 7.1 caption, no stray [Insert table here], 7.1 used consistently."""
@@ -2864,7 +2873,8 @@ Numbered deployment steps:
             format_appendix_b_glossary,
         )
         inst = build_deterministic_installation_section("10.3 Installation Process", front_matter=fm_cb)
-        self.assertIn("uvicorn app.main:app --host 127.0.0.1 --port 8001 --reload", inst)
+        self.assertIn("uvicorn app.main:app --host 127.0.0.1 --port 8001", inst)
+        self.assertNotIn("--reload", inst)
 
         dd = build_deterministic_data_dictionary_section("7.3 Data Dictionary", front_matter=fm_cb)
         self.assertIn("users", dd)
@@ -3230,6 +3240,292 @@ Numbered deployment steps:
         topic, fm = self._crime_pattern_blank_tests_fixture()
         sec_103 = build_deterministic_installation_section("10.3 Installation Process", "###", topic=topic, front_matter=fm)
         self.assertIn("```bash\npython -m venv .venv\n.venv\\Scripts\\activate\npip install -r requirements.txt\n```", sec_103)
+
+    def test_notify_on_complete_email_and_settings_toggle(self):
+        """Completion email is sent once per run only when notify_on_complete is True; SMTP failures do not fail the run."""
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app.models import Base, User, UserSettings, Run
+        from app import main as app_main
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+        with TestSession() as db:
+            user = User(id="u_notify_1", email="notify@example.com")
+            settings = UserSettings(user_id="u_notify_1", notify_on_complete=True)
+            run_on = Run(
+                id="run_notify_on",
+                user_id="u_notify_1",
+                topic="CiteBolt Notification Test",
+                report_type="auto",
+                status="running",
+            )
+            run_off = Run(
+                id="run_notify_off",
+                user_id="u_notify_1",
+                topic="Silent Run Test",
+                report_type="auto",
+                status="running",
+            )
+            run_smtp_err = Run(
+                id="run_smtp_err",
+                user_id="u_notify_1",
+                topic="SMTP Failure Safe Test",
+                report_type="auto",
+                status="running",
+            )
+            db.add_all([user, settings, run_on, run_off, run_smtp_err])
+            db.commit()
+
+            # Settings endpoint toggles notify_on_complete
+            got = app_main.get_settings(user=user, db=db)
+            self.assertTrue(got["notify_on_complete"])
+            updated = app_main.update_settings({"notify_on_complete": False}, user=user, db=db)
+            self.assertFalse(updated["notify_on_complete"])
+            updated_on = app_main.update_settings({"notify_on_complete": True}, user=user, db=db)
+            self.assertTrue(updated_on["notify_on_complete"])
+
+        state_done = {
+            "report": "# CiteBolt Notification Test\n\n## Overview\n\nComplete report body.",
+            "sources": [],
+            "token_usage": 100,
+        }
+
+        with patch("app.db.SessionLocal", TestSession), patch(
+            "app.main.send_report_ready_email", return_value=True
+        ) as mock_send:
+            app_main._notified_runs.discard("run_notify_on")
+            app_main._run_finalise("run_notify_on", state_done, cancelled=False)
+            app_main._run_finalise("run_notify_on", state_done, cancelled=False)
+            self.assertEqual(mock_send.call_count, 1)
+            self.assertEqual(mock_send.call_args[0][0], "notify@example.com")
+            self.assertIn("CiteBolt Notification Test", mock_send.call_args[0][1])
+
+        with TestSession() as db:
+            app_main.update_settings({"notify_on_complete": False}, user=db.get(User, "u_notify_1"), db=db)
+
+        with patch("app.db.SessionLocal", TestSession), patch(
+            "app.main.send_report_ready_email", return_value=True
+        ) as mock_send_off:
+            app_main._notified_runs.discard("run_notify_off")
+            app_main._run_finalise("run_notify_off", state_done, cancelled=False)
+            self.assertEqual(mock_send_off.call_count, 0)
+
+        with TestSession() as db:
+            app_main.update_settings({"notify_on_complete": True}, user=db.get(User, "u_notify_1"), db=db)
+
+        with patch("app.db.SessionLocal", TestSession), patch(
+            "app.main.send_report_ready_email", side_effect=RuntimeError("SMTP connection refused")
+        ):
+            app_main._notified_runs.discard("run_smtp_err")
+            app_main._run_finalise("run_smtp_err", state_done, cancelled=False)
+
+        with TestSession() as db:
+            finished_row = db.get(Run, "run_smtp_err")
+            self.assertEqual(finished_row.status, "completed")
+
+    def test_banned_invented_filler_removed_unless_in_facts(self):
+        """Invented filler phrases are stripped unless explicitly present in facts."""
+        from app.agents.section_engine import filter_grounded_college_abstract
+
+        filler_text = (
+            "CiteBolt uses FastAPI and SQLite. "
+            "Collaboration artifacts such as design sketches and workflow diagrams are stored alongside the repository. "
+            "Scheduling balances allocation of the single-student resource. "
+            "The pipeline reduces effort while minimizing human error. "
+            "Email OTP delivery can be vulnerable to phishing attacks."
+        )
+        filtered = filter_grounded_college_section(
+            "6.1 Introduction",
+            filler_text,
+            "Project Name: CiteBolt\nTechnologies: FastAPI, SQLite",
+            topic="CiteBolt",
+            front_matter={"projectTitle": "CiteBolt", "useCiteboltPreset": True},
+        )
+        self.assertNotIn("design sketches", filtered.lower())
+        self.assertNotIn("stored alongside the repository", filtered.lower())
+        self.assertNotIn("single-student resource", filtered.lower())
+        self.assertNotIn("minimizing human error", filtered.lower())
+        self.assertNotIn("phishing", filtered.lower())
+
+        filtered_abs = filter_grounded_college_abstract(
+            f"## Abstract\n\n{filler_text}",
+            proj_name="CiteBolt",
+            domain_name="AI Research Workflows",
+            fact_sheet="Project Name: CiteBolt\nTechnologies: FastAPI, SQLite",
+            front_matter={"projectTitle": "CiteBolt", "useCiteboltPreset": True},
+        )
+        self.assertNotIn("design sketches", filtered_abs.lower())
+        self.assertNotIn("minimizing human error", filtered_abs.lower())
+        self.assertNotIn("phishing", filtered_abs.lower())
+
+    def test_e2e_citebolt_preset_payload_generates_verified_sections_and_chapter8(self):
+        """End-to-end fake-LLM test with the exact frontend CiteBolt preset payload."""
+        from app.models import Base
+        from app.agents.section_engine import get_verified_test_count
+
+        topic = "CiteBolt: An AI Research and Report Generator Using Multi-Agent LLM Workflows"
+        exact_frontend_payload = {
+            "topic": topic,
+            "context": (
+                "CiteBolt is a full-stack AI research assistant built with FastAPI, LangGraph "
+                "(Research, Analysis, and Writer agents), Tavily Search API, Groq LLM API, "
+                "React + Vite + Tailwind CSS, SQLite via SQLAlchemy, OTP email login, and ReportLab PDF / python-docx export."
+            ),
+            "reportType": "auto",
+            "length": "standard",
+            "targetWords": 4000,
+            "template_outline": [
+                {"level": 1, "title": "Title page", "is_auto": True},
+                {"level": 1, "title": "Certificate", "is_auto": True},
+                {"level": 1, "title": "Abstract", "target_words": 250},
+                {"level": 1, "title": "Chapter 1 Introduction"},
+                {"level": 2, "title": "1.1 Overview of the Domain", "target_words": 150},
+                {"level": 2, "title": "1.2 Introduction to [Project]", "target_words": 150},
+                {"level": 2, "title": "1.4 Objectives of the Project", "target_words": 150},
+                {"level": 2, "title": "1.5 Scope of the System", "target_words": 150},
+                {"level": 1, "title": "Chapter 4 System Design"},
+                {"level": 2, "title": "4.6 Data Design", "target_words": 200},
+                {"level": 1, "title": "Chapter 7 Software Implementation"},
+                {"level": 2, "title": "7.3 Database Design (Data Dictionary)", "target_words": 250},
+                {"level": 1, "title": "Chapter 8 Software Testing"},
+                {"level": 2, "title": "8.1 Introduction", "target_words": 100},
+                {"level": 2, "title": "8.2 Testing Objectives", "target_words": 150},
+                {"level": 2, "title": "8.3 Types of Testing", "target_words": 200},
+                {"level": 2, "title": "8.4 Test Environment", "target_words": 150},
+                {"level": 2, "title": "8.5 Test Cases", "target_words": 250},
+                {"level": 2, "title": "8.6 Test Plan", "target_words": 150},
+                {"level": 2, "title": "8.7 Bug Tracking and Reporting", "target_words": 100},
+                {"level": 2, "title": "8.8 Performance Testing", "target_words": 100},
+                {"level": 2, "title": "8.9 Security Testing", "target_words": 100},
+                {"level": 2, "title": "8.10 Summary", "target_words": 50},
+                {"level": 1, "title": "Chapter 10 Deployment and Maintenance"},
+                {"level": 2, "title": "10.3 Installation Process", "target_words": 150},
+                {"level": 2, "title": "10.5 Maintenance", "target_words": 150},
+                {"level": 2, "title": "10.6 Backup and Recovery", "target_words": 150},
+                {"level": 2, "title": "10.7 Challenges During Deployment", "target_words": 150},
+                {"level": 2, "title": "10.8 Summary", "target_words": 100},
+                {"level": 1, "title": "References", "is_auto": True},
+                {"level": 1, "title": "Appendix B: Glossary", "is_auto": True},
+            ],
+            "front_matter": {
+                "projectTitle": topic,
+                "teamMembers": [{"name": "siddhardha", "prn": "1368"}],
+                "guide": "",
+                "coordinator": "",
+                "hod": "",
+                "dean": "",
+                "department": "Computer Science and Engineering (AI & ML)",
+                "university": "Sandip University",
+                "academicYear": "2026-27",
+                "submissionMonthYear": "December 2026",
+                "degree": "B.Tech",
+                "teamSize": "",
+                "duration": "",
+                "deploymentStatus": "Local development environment",
+                "databaseTables": "users, otp_codes, runs, templates, user_settings, contact_messages",
+                "mainEndpoints": "GET /api/health, POST /api/auth/request-otp, POST /api/auth/verify-otp",
+                "relatedWork": "",
+                "technologies": "FastAPI, React, Vite, Tailwind CSS, SQLite, SQLAlchemy, LangGraph, Tavily Search API, Groq LLM API, Gmail SMTP, ReportLab, python-docx, pytest",
+                "tests": "automated pytest unit tests with mocked LLM and search responses",
+                "features": "Autonomous multi-agent research pipeline (Research, Analysis, Writer), academic citation verification, local SQLite persistence, document export in PDF and DOCX",
+                "installCommands": "python -m venv .venv\n.venv\\Scripts\\activate\npip install -r backend\\requirements.txt\ncd backend\nuvicorn app.main:app --host 127.0.0.1 --port 8001\n# In a second terminal, from the project root:\nnpm install\nnpm run dev",
+                "useCiteboltPreset": True,
+            },
+        }
+
+        def fake_llm(prompt, *args, **kwargs):
+            p_low = str(prompt).lower()
+            if "extract 4-5 concise domain background facts" in p_low:
+                return (
+                    "- Multi-agent LLM pipelines decompose search, analysis, and synthesis.",
+                    {"input_tokens": 10, "output_tokens": 10},
+                )
+            if "abstract" in p_low:
+                return (
+                    "## Abstract\n\nCiteBolt automates structured research reports using LangGraph Research, Analysis, and Writer agents backed by FastAPI and SQLite. "
+                    "Automated pytest unit tests validate formatting with mocked LLM responses.",
+                    {"input_tokens": 10, "output_tokens": 20},
+                )
+            if "8.5 test cases" in p_low:
+                return (
+                    "The test suite executes 14 unit tests using pytest with mocked LLM and search responses.",
+                    {"input_tokens": 10, "output_tokens": 15},
+                )
+            # Return minimal prose + banned filler to verify grounded fallbacks and filler stripping
+            return (
+                "CiteBolt uses FastAPI, LangGraph, React, and SQLite. "
+                "Collaboration artifacts such as design sketches and workflow diagrams are stored alongside the repository. "
+                "This helps minimizing human error and phishing risks.",
+                {"input_tokens": 10, "output_tokens": 20},
+            )
+
+        def fake_collect(q, *args, **kwargs):
+            return [
+                {
+                    "title": "LangGraph Multi-Agent Survey",
+                    "url": "https://arxiv.org/abs/2401.00001",
+                    "content": "Orchestration of research and writing agents improves structured synthesis.",
+                }
+            ]
+
+        state = {
+            "topic": exact_frontend_payload["topic"],
+            "context": exact_frontend_payload["context"],
+            "report_type": "template",
+            "outline": exact_frontend_payload["template_outline"],
+            "front_matter": exact_frontend_payload["front_matter"],
+        }
+
+        with patch.object(section_engine, "_collect_sources", side_effect=fake_collect), patch.object(
+            section_engine, "generate_text", side_effect=fake_llm
+        ):
+            res = section_engine.run_section_pipeline(state, lambda ev: None, lambda: False)
+
+        report = res.get("report", "")
+        self.assertTrue(len(report) > 500)
+
+        # 7.3 contains all 6 table names from Base.metadata.tables
+        m_73 = re.search(r"##\s*7\.3\b.*?(?=\n#\s|\n##\s|\Z)", report, re.DOTALL)
+        self.assertIsNotNone(m_73, "Section 7.3 missing from generated report")
+        sec_73 = m_73.group(0)
+        for tbl_name in Base.metadata.tables.keys():
+            self.assertIn(tbl_name, sec_73)
+
+        # 10.3 contains install/run commands matching real project layout
+        m_103 = re.search(r"##\s*10\.3\b.*?(?=\n#\s*Chapter\b|\n##\s|\n###\s|\Z)", report, re.DOTALL)
+        self.assertIsNotNone(m_103, "Section 10.3 missing from generated report")
+        sec_103 = m_103.group(0)
+        self.assertIn("python -m venv .venv", sec_103)
+        self.assertIn(".venv\\Scripts\\activate", sec_103)
+        self.assertIn("pip install -r backend\\requirements.txt", sec_103)
+        self.assertIn("cd backend", sec_103)
+        self.assertIn("uvicorn app.main:app --host 127.0.0.1 --port 8001", sec_103)
+        self.assertNotIn("--reload", sec_103)
+        self.assertIn("# In a second terminal, from the project root:", sec_103)
+        self.assertIn("npm install", sec_103)
+        self.assertIn("npm run dev", sec_103)
+        self.assertNotIn("cd frontend", sec_103)
+
+        # 4.6, 1.4, and 10.5-10.8 are grounded CiteBolt sections (not placeholders)
+        for hdr in ["4.6", "1.4", "10.5", "10.6", "10.7", "10.8"]:
+            m_sec = re.search(rf"##\s*{re.escape(hdr)}\b.*?(?=\n#\s|\n##\s|\Z)", report, re.DOTALL)
+            self.assertIsNotNone(m_sec, f"Section {hdr} missing")
+            self.assertNotIn("[Add your ", m_sec.group(0), f"Section {hdr} should not be a placeholder")
+
+        # Chapter 8 is NOT placeholders and 8.5 uses get_verified_test_count()
+        m_ch8 = re.search(r"#\s*Chapter\s*8\b.*?(?=\n#\s*Chapter\s|\Z)", report, re.DOTALL)
+        self.assertIsNotNone(m_ch8, "Chapter 8 missing from generated report")
+        ch8_text = m_ch8.group(0)
+        self.assertNotIn("[Add your ", ch8_text)
+        expected_cnt = get_verified_test_count()
+        self.assertIn(f"{expected_cnt} automated pytest unit tests", ch8_text)
+
+        # Invented filler must not appear
+        for banned in ["design sketches", "single-student resource", "minimizing human error", "phishing"]:
+            self.assertNotIn(banned, report.lower())
 
 
 if __name__ == "__main__":

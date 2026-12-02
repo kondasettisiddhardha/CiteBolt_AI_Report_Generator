@@ -795,20 +795,15 @@ def build_deterministic_installation_section(
         lines = [
             f"{heading_prefix} {display_title}",
             "",
-            "The installation process requires configuring the backend Python runtime and the frontend Node.js environment. First, initialize and launch the backend service:",
+            "The installation process requires configuring the Python virtual environment in the project root, launching the FastAPI backend from `backend/`, and starting the Vite frontend in a second terminal from the project root:",
             "",
             "```bash",
-            "cd backend",
             "python -m venv .venv",
             ".venv\\Scripts\\activate",
-            "pip install -r requirements.txt",
-            "uvicorn app.main:app --host 127.0.0.1 --port 8001 --reload",
-            "```",
-            "",
-            "Next, in a separate terminal, install the frontend packages and start the Vite development server:",
-            "",
-            "```bash",
-            "cd frontend",
+            "pip install -r backend\\requirements.txt",
+            "cd backend",
+            "uvicorn app.main:app --host 127.0.0.1 --port 8001",
+            "# In a second terminal, from the project root:",
             "npm install",
             "npm run dev",
             "```",
@@ -987,7 +982,7 @@ def build_compact_project_fact_sheet(topic: str, context: str, front_matter: dic
         lines.append(f"How to Run: {install_cmd}")
     elif is_citebolt:
         lines.append(
-            "How to Run: from backend/: uvicorn app.main:app --host 127.0.0.1 --port 8001 --reload and npm run dev for the frontend."
+            "How to Run: python -m venv .venv, .venv\\Scripts\\activate, pip install -r backend\\requirements.txt, cd backend && uvicorn app.main:app --host 127.0.0.1 --port 8001; root terminal: npm install, npm run dev."
         )
     else:
         lines.append("How to Run: [Not specified - do NOT invent run commands]")
@@ -1000,17 +995,18 @@ def build_compact_project_fact_sheet(topic: str, context: str, front_matter: dic
         lines.append("Verified Architecture: System specification as outlined in project topic.")
 
     if is_citebolt:
+        verified_tests_cnt = get_verified_test_count()
         lines.extend([
             "Strict Rule: Ground Truth Rules for ALL Chapters:",
             "1. Describe project ONLY from facts above; never attribute web snippets to project.",
             "2. System coordinates 3 agents (Research, Analysis, Writer) using LangGraph; NEVER write single-agent.",
-            "3. Duration blank = no time periods. Testing covers 14 unit tests with mocked LLM/search.",
+            f"3. Duration blank = no time periods. Testing covers {verified_tests_cnt} automated pytest unit tests with mocked LLM/search.",
             "4. Unspecified details: write generically or '[Add your <thing> here.]'. Sec 10.3 uses exact run command.",
             "NOT TRUE / DO NOT WRITE (Strictly Forbidden Claims):",
             "- SQLite is the only database (do NOT mention PostgreSQL, MySQL, MongoDB, Redis).",
             "- 3 agents only (no Synthesis/Formatting/knowledge graph/central controller/citation agent).",
             "- No 'stores credentials/passwords', 'race conditions', 'lacks built-in persistence', 'concurrent requests'.",
-            "- Section 8.2 objectives cover ONLY the 14 unit tests (no OTP/resume/concurrency).",
+            "- Section 8.2 objectives cover ONLY the automated pytest unit tests (no OTP/resume/concurrency).",
         ])
     else:
         lines.extend([
@@ -1168,8 +1164,16 @@ def ensure_unique_figure_and_table_captions(md: str, is_short: bool = False) -> 
 
     raw_lines = body_part.split("\n")
     split_lines: list[str] = []
+    in_split_fence = False
     for line in raw_lines:
         stripped = line.strip()
+        if stripped.startswith("```"):
+            in_split_fence = not in_split_fence
+            split_lines.append(line)
+            continue
+        if in_split_fence:
+            split_lines.append(line)
+            continue
         pattern = r"(?<!^)(?=(?:Fig\.|Figure|Table)\s+\d+(?:\.\d+)?[:\-–—])"
         sub_parts = re.split(pattern, stripped, flags=re.IGNORECASE)
         for part in sub_parts:
@@ -1211,8 +1215,17 @@ def ensure_unique_figure_and_table_captions(md: str, is_short: bool = False) -> 
             return True
         return False
 
+    in_code_fence = False
     for line_idx, line in enumerate(split_lines):
         stripped = line.strip()
+
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            out_entries.append((current_sec_idx, current_ch, line, True))
+            continue
+        if in_code_fence:
+            out_entries.append((current_sec_idx, current_ch, line, True))
+            continue
 
         ch_m = re.match(r"^#\s*Chapter\s+(\d+)", stripped, re.IGNORECASE)
         if ch_m:
@@ -1841,7 +1854,7 @@ def _clean_single_section_dangling(text: str) -> str:
             continue
 
         # Preserve code blocks and installation blocks unconditionally
-        if p_strip.startswith("```") or p_strip.endswith("```") or "cd backend" in p_strip or "cd frontend" in p_strip:
+        if p_strip.startswith("```") or p_strip.endswith("```") or "cd backend" in p_strip or "npm run dev" in p_strip:
             cleaned_paras.append(p_strip)
             continue
 
@@ -1912,16 +1925,25 @@ def clean_dangling_fragments_and_placeholders(text: str) -> str:
     if not text:
         return text
 
-    # Drop lone empty list items (e.g. a lone "4." or "-")
+    # Preserve fenced code blocks verbatim while cleaning prose around them
+    code_blocks: list[str] = []
+
+    def _stash_code_block(match: re.Match[str]) -> str:
+        idx = len(code_blocks)
+        code_blocks.append(match.group(0))
+        return f"__CITEBOLT_CODE_BLOCK_{idx}__"
+
+    text = re.sub(r"```[^\n]*\n[\s\S]*?\n```", _stash_code_block, text)
+
+    # Drop lone empty list items (e.g. a lone "4." or "-") outside code fences
     cleaned_lines = []
     for line in text.split("\n"):
         if re.match(r"^\s*(?:\d+[\.\)]|[a-zA-Z][\.\)]|[-*])\s*$", line):
             continue
+        # Strip leading dangling punctuation such as ")." without breaking dotfiles like ".venv\Scripts\activate"
+        line = re.sub(r"^\s*(?:\)+[\.\,\;\:]*|[\,\;\:]+|\.(?![a-zA-Z0-9_\\/]))\s*", "", line)
         cleaned_lines.append(line)
     text = "\n".join(cleaned_lines)
-
-    # Strip leading dangling punctuation such as ")."
-    text = re.sub(r"(?m)^\s*[\)\.\,\;\:]+\s*", "", text)
 
     # Remove meta paragraph in 6.1 ("The introductory overview provides…")
     text = re.sub(r"[^\.\n]*\bthe\s+introductory\s+overview\s+provides\b[^\.\n]*\.?", "", text, flags=re.IGNORECASE)
@@ -1937,6 +1959,8 @@ def clean_dangling_fragments_and_placeholders(text: str) -> str:
         res = "\n\n".join(_clean_single_section_dangling(p) for p in parts)
     else:
         res = _clean_single_section_dangling(text)
+    for idx, block in enumerate(code_blocks):
+        res = res.replace(f"__CITEBOLT_CODE_BLOCK_{idx}__", block)
     res = re.sub(r"\n{3,}", "\n\n", res).strip()
     return res
 
@@ -2139,8 +2163,19 @@ def filter_grounded_college_section(
     norm_sec = sec_title.lower()
     facts_lower = fact_sheet.lower() if fact_sheet else ""
     is_citebolt = is_citebolt_project(topic, fm, fact_sheet)
+    explicit_preset = isinstance(fm, dict) and (
+        fm.get("useCiteboltPreset") is True
+        or str(fm.get("useCiteboltPreset", "")).lower() == "true"
+    )
     positive_facts = re.split(r"NOT TRUE\s*/\s*DO NOT WRITE", fact_sheet, flags=re.IGNORECASE)[0]
     pos_low = positive_facts.lower()
+    if isinstance(fm, dict):
+        fm_extra = " ".join(
+            str(fm.get(k) or "")
+            for k in ("technologies", "features", "tests", "databaseTables", "apiEndpoints", "mainEndpoints", "installCommands")
+        ).lower()
+        if fm_extra.strip():
+            pos_low = f"{pos_low} {fm_extra}".strip()
     allowed_tokens = build_allowed_tokens_set(positive_facts=positive_facts, is_citebolt=is_citebolt)
     tests_blank = is_testing_blank(fm, fact_sheet, is_citebolt=is_citebolt)
 
@@ -2156,7 +2191,11 @@ def filter_grounded_college_section(
         return build_deterministic_roadmap_section(sec_title, heading_prefix, topic=topic, front_matter=fm, fact_sheet=fact_sheet)
 
     # Deterministic Data Design for Section 4.6 (Item 6)
-    if re.search(r"^4\.6\s+data\s+design\b", sec_title, re.IGNORECASE) or norm_sec == "4.6 data design":
+    if (
+        (explicit_preset and re.search(r"^4\.6\b", sec_title))
+        or re.search(r"^4\.6\s+data\s+design\b", sec_title, re.IGNORECASE)
+        or norm_sec == "4.6 data design"
+    ):
         return build_deterministic_data_design_section(sec_title, heading_prefix, topic=topic, front_matter=fm)
 
     # Section 5.4: Database Technology (real path backend/app/models.py and drop migrated automatically)
@@ -2245,7 +2284,7 @@ Deployment challenges primarily center on managing external API rate limits and 
 
     # Section 8.7: defect tracking (Item 4)
     if any(k in norm_sec for k in ["8.7", "defect tracking", "bug tracking", "maintenance"]):
-        if "jira" not in facts_lower and "bug tracking" not in facts_lower and "defect" not in facts_lower:
+        if not explicit_preset and "jira" not in facts_lower and "bug tracking" not in facts_lower and "defect" not in facts_lower:
             return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
     # Section 9.6: comparison with existing systems
@@ -2488,6 +2527,19 @@ Deployment challenges primarily center on managing external API rate limits and 
                         first_dropped = True
                     continue
 
+            # Remove invented filler claims unless explicitly present in facts
+            invented_filler_checks = [
+                (r"\bdesign\s+sketches\b|\bstored\s+alongside\s+the\s+repository\b", ["design sketches", "stored alongside the repository"]),
+                (r"\bsingle-student\s+resource\b", ["single-student resource"]),
+                (r"\bminimiz(?:e|ing)\s+human\s+error\b", ["human error", "minimizing human error", "minimize human error"]),
+                (r"\bphishing\b", ["phishing"]),
+            ]
+            if any(re.search(pat, s_low) and not any(k in pos_low for k in kws) for pat, kws in invented_filler_checks):
+                logger.info("Grounding filter dropped in [%s]: %s (reason: invented filler)", sec_title, sent)
+                if sent_idx == 0:
+                    first_dropped = True
+                continue
+
             # Core functionality claims forbidden
             if re.search(r"\bcore\s+functionality\b", s_low):
                 logger.info("Grounding filter dropped in [%s]: %s (reason: core functionality claim)", sec_title, sent)
@@ -2498,10 +2550,6 @@ Deployment challenges primarily center on managing external API rate limits and 
             # Unsupported claims
             unsupported_claim = False
             for pat in BANNED_COLLEGE_CLAIM_PATTERNS:
-                if re.search(pat, s_low):
-                    logger.info("Grounding filter dropped in [%s]: %s (reason: unsupported claim: %s)", sec_title, sent, pat)
-                    unsupported_claim = True
-                    break
                 if re.search(pat, s_low):
                     logger.info("Grounding filter dropped in [%s]: %s (reason: unsupported claim: %s)", sec_title, sent, pat)
                     unsupported_claim = True
@@ -2939,7 +2987,7 @@ The implementation centers on three primary subsystems: the authentication modul
     # Section 8.1: Testing Strategy / Overview (Item 2 & Item 3)
     if re.search(r"^8\.1\b", sec_title) or (actual_ch_num == 8 and "overview" in norm_sec and "testing" in norm_sec):
         if not has_body_text or words_remaining < min_words:
-            if is_citebolt and facts_lower:
+            if is_citebolt and (facts_lower or explicit_preset):
                 return f"""{heading_prefix} {sec_title}
 
 The testing strategy focuses on automated pytest unit tests that check college-report generation quality and formatting using mocked LLM and search responses. External dependencies, including LLM inference and web search endpoints, are mocked to ensure deterministic and reproducible test execution."""
@@ -2954,10 +3002,21 @@ The testing strategy focuses on automated pytest unit tests that check college-r
 The test suite consists of automated pytest unit tests that check college-report generation quality and formatting using mocked LLM and search responses. Testing verifies report structure, caption normalization, table schemas, and grounding constraints without invoking live external APIs."""
             return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
-    # Section 8.4: Integration Testing (Item 2)
-    if re.search(r"^8\.4\b", sec_title) or (actual_ch_num == 8 and "integration" in norm_sec):
+    # Section 8.3: Types of Testing
+    if re.search(r"^8\.3\b", sec_title):
+        if (not has_body_text or words_remaining < min_words) and explicit_preset:
+            return f"""{heading_prefix} {sec_title}
+
+Verification centers on automated pytest unit tests with mocked LLM and search responses, checking deterministic report formatting, schema derivations from SQLAlchemy models, API route matching, and grounding rules."""
+
+    # Section 8.4: Integration Testing / Test Environment
+    if re.search(r"^8\.4\b", sec_title) or (actual_ch_num == 8 and ("integration" in norm_sec or "environment" in norm_sec)):
         if not has_body_text or words_remaining < min_words:
-            if is_citebolt and facts_lower:
+            if is_citebolt and (facts_lower or explicit_preset):
+                if "environment" in norm_sec:
+                    return f"""{heading_prefix} {sec_title}
+
+The test environment executes locally in Python using pytest with mocked Groq LLM and Tavily search dependencies, keeping automated verification isolated from live external APIs and local workstation data."""
                 return f"""{heading_prefix} {sec_title}
 
 Integration testing verifies the interaction between agent pipeline nodes and document export handlers using mocked LLM and search responses. Tests validate that agent state transitions produce well-formed section content and that document compilation correctly translates markdown into PDF and DOCX outputs without format corruption."""
@@ -2967,10 +3026,38 @@ Integration testing verifies the interaction between agent pipeline nodes and do
     if "8.5" in norm_sec or "test case" in norm_sec:
         cnt = get_verified_test_count()
         if not has_body_text or words_remaining < min_words:
+            if explicit_preset:
+                return f"""{heading_prefix} {sec_title}
+
+The verification suite comprises {cnt} automated pytest unit tests executed with mocked LLM and search responses to verify report structure, table schema matching, route consistency, caption normalization, and grounding rules."""
             return f"{heading_prefix} {sec_title}\n\n[Add your test case table here.]"
+        if explicit_preset and str(cnt) not in result:
+            return f"{result}\n\nThe test suite executes {cnt} automated pytest unit tests with mocked LLM and search responses."
     if "8.6" in norm_sec or "test plan" in norm_sec or "master test" in norm_sec:
         if not has_body_text or words_remaining < min_words:
+            if explicit_preset:
+                return f"""{heading_prefix} {sec_title}
+
+The test plan covers executing automated pytest unit tests with mocked LLM and search responses before finalizing updates, validating section grounding, deterministic formatting, and export output quality."""
             return f"{heading_prefix} {sec_title}\n\n[Add your test plan here.]"
+
+    if re.search(r"^8\.7\b", sec_title) and explicit_preset:
+        if not has_body_text or words_remaining < min_words:
+            return f"""{heading_prefix} {sec_title}
+
+Defects and execution failures are diagnosed using pytest assertion tracebacks during test runs and persisted runtime failure details in the SQLite `runs` table when background execution halts."""
+
+    if re.search(r"^8\.8\b", sec_title) and explicit_preset:
+        if not has_body_text or words_remaining < min_words:
+            return f"""{heading_prefix} {sec_title}
+
+Automated pytest unit tests evaluate pipeline behavior under mocked rate-limit and token-limit conditions to verify fallback handling without executing live load benchmarks."""
+
+    if re.search(r"^8\.9\b", sec_title) and explicit_preset:
+        if not has_body_text or words_remaining < min_words:
+            return f"""{heading_prefix} {sec_title}
+
+Security verification in the automated pytest unit test suite checks input length validation, safe error handling, and grounding filters using mocked external responses."""
 
     # Section 9.4: User Feedback fallback (Item 1 & Item 4)
     if any(k in norm_sec for k in ["9.4", "user feedback"]):
@@ -3468,6 +3555,18 @@ def filter_grounded_college_abstract(
                 # Generic mode with Testing supplied: only keep if it doesn't invent ungrounded tools/mocked LLM/search
                 if ("pytest" in s_low and "pytest" not in pos_low) or ("mocked llm" in s_low and "mocked llm" not in pos_low) or ("search" in s_low and "search" not in pos_low):
                     continue
+
+        if (
+            re.search(r"\bdesign\s+sketches\b|\bstored\s+alongside\s+the\s+repository\b", s_low)
+            and not any(k in pos_low for k in ("design sketches", "stored alongside the repository"))
+        ):
+            continue
+        if re.search(r"\bsingle-student\s+resource\b", s_low) and "single-student resource" not in pos_low:
+            continue
+        if re.search(r"\bminimiz(?:e|ing)\s+human\s+error\b", s_low) and "human error" not in pos_low:
+            continue
+        if re.search(r"\bphishing\b", s_low) and "phishing" not in pos_low:
+            continue
 
         # In generic (non-CiteBolt) mode: never mention agents, "mocked LLM", search, accuracy, or ungrounded results unless in supplied facts
         if not is_citebolt:
@@ -4509,7 +4608,7 @@ The CiteBolt system is deployed locally on a single machine utilizing a FastAPI 
 
             if actual_ch_num == 10 and ("10.3" in sec_title or "run" in norm_sec or "deployment" in norm_sec or "operation" in norm_sec):
                 if is_cb_project:
-                    rules.append("- HOW TO RUN (CRITICAL): State the exact commands to run the system: from backend/: `uvicorn app.main:app --host 127.0.0.1 --port 8001 --reload` and `npm run dev` for the frontend.")
+                    rules.append("- HOW TO RUN (CRITICAL): State the exact commands to run the system: `python -m venv .venv`, `.venv\\Scripts\\activate`, `pip install -r backend\\requirements.txt`, `cd backend` then `uvicorn app.main:app --host 127.0.0.1 --port 8001`, and in a second terminal from the project root `npm install` and `npm run dev`.")
                 else:
                     inst_cmd = (front_matter or {}).get("installCommands", "").strip() if isinstance(front_matter, dict) else ""
                     if inst_cmd:
@@ -5167,9 +5266,15 @@ def finalise_run_from_sections(run_id: str, session: Any = None) -> dict[str, An
         r.outline_json = json.dumps(outline, ensure_ascii=False)
         r.report_markdown = final_markdown
         r.word_count = word_count
+        prev_status = r.status
         r.status = "completed"
         r.completed_at = datetime.utcnow()
         session.commit()
+        try:
+            from app.main import maybe_send_run_complete_email
+            maybe_send_run_complete_email(session, r, prev_status)
+        except Exception:
+            pass
 
         # Update active run if present
         from app.runtime import get_active

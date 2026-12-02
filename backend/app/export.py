@@ -1730,8 +1730,12 @@ def _body_blocks(markdown: str) -> list[dict[str, Any]]:
         line = raw_line.rstrip()
         stripped = line.strip()
 
-        # Code block reset on markdown headings: a code block can NEVER swallow a heading
-        if in_code and re.match(r"^#{1,4}\s+", stripped):
+        # Code block reset on markdown headings: a code block can NEVER swallow a real section heading
+        if in_code and re.match(
+            r"^(?:#{2,4}\s+\S|#\s+(?:\d+\.\d+\b|Chapter\s+\d+\b|Abstract\b|References\b|Appendix\b))",
+            stripped,
+            re.IGNORECASE,
+        ):
             in_code = False
             if code_lines:
                 blocks.append({"kind": "code", "text": "\n".join(code_lines)})

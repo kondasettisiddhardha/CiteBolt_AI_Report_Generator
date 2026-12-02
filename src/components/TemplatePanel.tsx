@@ -117,7 +117,12 @@ export default function TemplatePanel({
       const totalWords = rescaled.reduce((sum, s) => sum + (s.target_words || 0), 0);
       const oldTotal = outline.reduce((sum, s) => sum + (s.target_words || 0), 0);
       if (Math.abs(totalWords - oldTotal) > 100) {
-        onUpdate(rescaled, isCollegeChipActive ? collegeForm : undefined, isCollegeChipActive, templateName);
+        onUpdate(
+          rescaled,
+          isCollegeChipActive ? (frontMatter ?? collegeForm) : undefined,
+          isCollegeChipActive,
+          templateName,
+        );
       }
     }
   }, [targetTotalWords]);
@@ -255,14 +260,25 @@ export default function TemplatePanel({
   };
 
   const handleApplyCiteboltPreset = () => {
+    const activeOutline =
+      outline && outline.length > 0
+        ? outline
+        : scaleOutlineWords(COLLEGE_OUTLINE_TEMPLATE, targetTotalWords);
+    const preservedTitle = collegeForm.projectTitle?.trim()
+      ? collegeForm.projectTitle
+      : (cleanTopic || CITEBOLT_PRESET_FRONT_MATTER.projectTitle || "CiteBolt");
+    const preservedDegree = collegeForm.degree?.trim()
+      ? collegeForm.degree
+      : (CITEBOLT_PRESET_FRONT_MATTER.degree || "");
     const updated: CollegeFrontMatter = {
       ...collegeForm,
       ...CITEBOLT_PRESET_FRONT_MATTER,
+      projectTitle: preservedTitle,
+      degree: preservedDegree,
+      useCiteboltPreset: true,
     };
     setCollegeForm(updated);
-    if (outline) {
-      onUpdate(outline, updated, true, templateName);
-    }
+    onUpdate(activeOutline, updated, true, templateName || "College project report");
     toast.success("Applied CiteBolt project facts preset");
   };
 
@@ -595,9 +611,13 @@ export default function TemplatePanel({
               <button
                 type="button"
                 onClick={handleApplyCiteboltPreset}
-                className="self-start sm:self-auto inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface-hover hover:border-accent transition-colors"
+                className={`self-start sm:self-auto inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                  collegeForm.useCiteboltPreset
+                    ? "border-accent bg-accent/10 text-accent"
+                    : "border-line bg-surface text-fg hover:bg-surface-hover hover:border-accent"
+                }`}
               >
-                Use CiteBolt project facts
+                {collegeForm.useCiteboltPreset ? "✓ CiteBolt project facts applied" : "Use CiteBolt project facts"}
               </button>
             </div>
             <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">

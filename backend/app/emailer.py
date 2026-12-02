@@ -1,5 +1,6 @@
 """Outbound email: Resend first, then SMTP, then the console in development."""
 
+import html as html_lib
 import logging
 import smtplib
 from email.message import EmailMessage
@@ -10,6 +11,7 @@ from app.config import (
     APP_NAME,
     CONTACT_EMAIL,
     FROM_EMAIL,
+    FRONTEND_URL,
     RESEND_API_KEY,
     SMTP_HOST,
     SMTP_PASS,
@@ -102,3 +104,27 @@ def send_contact_message(name: str, email: str, subject: str, message: str) -> b
   <p style="white-space:pre-wrap">{message}</p>
 </div>"""
     return send_email(CONTACT_EMAIL, f"[{APP_NAME}] {subject}", html, text=message)
+
+
+def send_report_ready_email(email: str, report_title: str, run_id: str) -> bool:
+    """Send one completion email when a report finishes."""
+    clean_title = (report_title or "Research report").strip()
+    subject = f"Your report {clean_title} is ready"
+    report_url = f"{FRONTEND_URL.rstrip('/')}/reports/{run_id}"
+    escaped_title = html_lib.escape(clean_title)
+    escaped_url = html_lib.escape(report_url)
+    html = f"""\
+<div style="background:#0a0a0a;padding:32px;font-family:Inter,Helvetica,Arial,sans-serif">
+  <div style="max-width:520px;margin:0 auto;background:#0f0f10;border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:32px;color:#e5e5e5">
+    <p style="margin:0 0 8px;font-size:14px;letter-spacing:0.12em;text-transform:uppercase;"><span style="color:#14b8a6;font-weight:700;">CITE</span><span style="color:#ffffff;font-weight:700;">BOLT</span></p>
+    <h1 style="margin:0 0 12px;font-size:20px;color:#ffffff">Your report is ready</h1>
+    <p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#b3b3b3">
+      <strong style="color:#ffffff">{escaped_title}</strong> has finished generating.
+    </p>
+    <p style="margin:0">
+      <a href="{escaped_url}" style="display:inline-block;background:#0d9488;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:10px 18px;border-radius:8px;">Open report</a>
+    </p>
+  </div>
+</div>"""
+    text = f"Your report {clean_title} is ready.\n\nOpen it here: {report_url}"
+    return send_email(email, subject, html, text=text)

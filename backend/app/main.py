@@ -7,6 +7,7 @@ over SSE, and exportable as Markdown, PDF or Word.
 
 import json
 import logging
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
@@ -49,7 +50,7 @@ from app.config import (
     SUPPORT_EMAIL,
 )
 from app.db import get_db, init_db
-from app.emailer import send_contact_message, send_otp_code
+from app.emailer import send_contact_message, send_otp_code, send_report_ready_email
 from app.export import markdown_to_docx, markdown_to_pdf
 from app.models import ContactMessage, OtpCode, Run, User, UserSettings
 from app.runtime import cancel_run, get_active, start_run
@@ -399,6 +400,38 @@ def start_research(
     return {"run_id": run.id}
 
 
+_notified_runs_lock = threading.Lock()
+_notified_runs: set[str] = set()
+
+
+def maybe_send_run_complete_email(session: Session, row: Run, prev_status: str | None) -> bool:
+    """Send at most one completion email if the user enabled notify_on_complete."""
+    try:
+        if row.status not in {"completed", "completed_with_warnings"}:
+            return False
+        if prev_status in {"completed", "completed_with_warnings"}:
+            return False
+        if not row.user_id:
+            return False
+        user = session.get(User, row.user_id)
+        if not user or not user.email:
+            return False
+        settings = session.get(UserSettings, row.user_id)
+        notify_enabled = bool(settings.notify_on_complete) if settings is not None else True
+        if not notify_enabled:
+            return False
+        with _notified_runs_lock:
+            if row.id in _notified_runs:
+                return False
+            _notified_runs.add(row.id)
+        report_title = (row.title or row.topic or "Research report").strip()
+        send_report_ready_email(user.email, report_title, row.id)
+        return True
+    except Exception as exc:
+        logger.warning("Completion notification failed for run %s (%s)", getattr(row, "id", "?"), type(exc).__name__)
+        return False
+
+
 def _run_finalise(run_id: str, state: dict[str, Any], cancelled: bool) -> None:
     from app.db import SessionLocal
     from app.llm import compute_cost
@@ -408,6 +441,7 @@ def _run_finalise(run_id: str, state: dict[str, Any], cancelled: bool) -> None:
         row = session.get(Run, run_id)
         if row is None:
             return
+        prev_status = row.status
         now = datetime.now(timezone.utc)
         if cancelled:
             row.status = "failed"
@@ -469,6 +503,7 @@ def _run_finalise(run_id: str, state: dict[str, Any], cancelled: bool) -> None:
             row.error_message = str(errors[-1].get("error")) if errors else "No report was produced."
             row.completed_at = now
         session.commit()
+        maybe_send_run_complete_email(session, row, prev_status)
     finally:
         session.close()
 
@@ -846,6 +881,7 @@ def _settings_payload(settings: UserSettings) -> dict[str, Any]:
         "default_report_type": settings.default_report_type,
         "default_export_format": settings.default_export_format,
         "theme": settings.theme,
+        "notify_on_complete": bool(settings.notify_on_complete),
     }
 
 
@@ -883,6 +919,8 @@ def update_settings(
     settings.default_report_type = report_type
     settings.default_export_format = export_format
     settings.theme = theme
+    if "notify_on_complete" in payload:
+        settings.notify_on_complete = bool(payload["notify_on_complete"])
     db.add(settings)
     db.commit()
     return _settings_payload(settings)

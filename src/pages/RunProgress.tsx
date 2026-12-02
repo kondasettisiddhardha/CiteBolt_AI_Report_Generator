@@ -3,6 +3,8 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
+  Bell,
+  BellOff,
   Check,
   ChevronDown,
   ChevronRight,
@@ -21,6 +23,13 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { API_BASE, api, exportUrl } from "@/lib/api";
+import {
+  getNotifyWhenReadyChoice,
+  isBrowserNotificationSupported,
+  notifyRunTransition,
+  requestNotifyWhenReadyPermission,
+  setNotifyWhenReadyChoice,
+} from "@/lib/notifications";
 
 type StepState = "idle" | "running" | "done" | "failed";
 
@@ -97,10 +106,53 @@ export default function RunProgress() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [stepsOpen, setStepsOpen] = useState(false);
   const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
+  const [notifyEnabled, setNotifyEnabled] = useState<boolean>(() => getNotifyWhenReadyChoice());
   const readerRef = useRef<AbortController | null>(null);
+  const prevStatusRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    prevStatusRef.current = null;
+  }, [id]);
+
+  const handleToggleNotify = async () => {
+    if (!isBrowserNotificationSupported()) {
+      toast.error("Browser notifications are not supported here.");
+      return;
+    }
+    if (notifyEnabled) {
+      setNotifyWhenReadyChoice(false);
+      setNotifyEnabled(false);
+      toast.message("Notifications muted for ready reports.");
+      return;
+    }
+    const res = await requestNotifyWhenReadyPermission();
+    setNotifyEnabled(res.enabled);
+    if (res.enabled) {
+      toast.success("We'll notify you when your report is ready.");
+    } else if (res.permission === "denied") {
+      toast.error("Notifications are blocked in your browser settings.");
+    }
+  };
 
   const loadRun = useCallback(async () => {
     const data = await api<RunDetail>(`/api/runs/${id}`);
+    const prevStatus = prevStatusRef.current;
+    prevStatusRef.current = data.status;
+    if (
+      prevStatus === "running" &&
+      (data.status === "completed" ||
+        data.status === "completed_with_warnings" ||
+        data.status === "failed" ||
+        data.status === "interrupted")
+    ) {
+      const isFailure = data.status === "failed" || data.status === "interrupted";
+      notifyRunTransition({
+        runId: data.id,
+        title: data.title?.trim() || data.topic || "Research report",
+        status: data.status,
+        onOpen: () => navigate(isFailure ? `/runs/${data.id}` : `/reports/${data.id}`),
+      });
+    }
     setRun(data);
     if (typeof data.elapsed_seconds === "number" && data.elapsed_seconds > 0) {
       setSeconds(data.elapsed_seconds);
@@ -135,7 +187,7 @@ export default function RunProgress() {
       });
     }
     return data;
-  }, [id]);
+  }, [id, navigate]);
 
   useEffect(() => {
     void loadRun().catch((error) =>
@@ -386,6 +438,25 @@ export default function RunProgress() {
 
         {/* Action buttons */}
         <div className="flex items-center gap-2">
+          {isRunning && isBrowserNotificationSupported() && (
+            <button
+              type="button"
+              onClick={() => void handleToggleNotify()}
+              aria-pressed={notifyEnabled}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                notifyEnabled
+                  ? "border-accent bg-accent/10 text-accent"
+                  : "border-line bg-surface text-fg hover:bg-surface-hover"
+              }`}
+            >
+              {notifyEnabled ? (
+                <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {notifyEnabled ? "Notifications on" : "Notify me when ready"}
+            </button>
+          )}
           {isRunning && (
             <button
               type="button"

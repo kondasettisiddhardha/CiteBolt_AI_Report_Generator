@@ -25,16 +25,23 @@ export default function Settings() {
   const [theme, setTheme] = useState<ThemePreference>(getStoredTheme);
   const [reportType, setReportType] = useState<ReportType>("auto");
   const [exportFormat, setExportFormat] = useState<"md" | "pdf" | "docx">("md");
+  const [notifyOnComplete, setNotifyOnComplete] = useState<boolean>(true);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    api<{ default_report_type: ReportType; default_export_format: "md" | "pdf" | "docx"; theme: ThemePreference }>(
-      "/api/settings",
-    )
+    api<{
+      default_report_type: ReportType;
+      default_export_format: "md" | "pdf" | "docx";
+      theme: ThemePreference;
+      notify_on_complete?: boolean;
+    }>("/api/settings")
       .then((data) => {
         setReportType(data.default_report_type);
         setExportFormat(data.default_export_format);
+        if (typeof data.notify_on_complete === "boolean") {
+          setNotifyOnComplete(data.notify_on_complete);
+        }
       })
       .catch(() => undefined)
       .finally(() => setLoading(false));
@@ -45,7 +52,14 @@ export default function Settings() {
     return watchSystemTheme(() => setStoredTheme("system"));
   }, [theme]);
 
-  async function persist(next: Partial<{ theme: ThemePreference; reportType: ReportType; exportFormat: string }>) {
+  async function persist(
+    next: Partial<{
+      theme: ThemePreference;
+      reportType: ReportType;
+      exportFormat: string;
+      notifyOnComplete: boolean;
+    }>,
+  ) {
     setSaving(true);
     try {
       await api("/api/settings", {
@@ -54,6 +68,7 @@ export default function Settings() {
           theme: next.theme ?? theme,
           default_report_type: next.reportType ?? reportType,
           default_export_format: next.exportFormat ?? exportFormat,
+          notify_on_complete: next.notifyOnComplete ?? notifyOnComplete,
         }),
       });
     } catch {
@@ -201,6 +216,34 @@ export default function Settings() {
                       {option.label}
                     </button>
                   ))}
+                </div>
+              </div>
+
+              <div className="mt-4 border-t border-line pt-4">
+                <p className="text-xs font-medium uppercase tracking-wide text-muted">Notifications</p>
+                <div className="mt-2 flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-sm font-medium text-fg">Email me when a report is ready</p>
+                    <p className="text-xs text-muted">Send a one-time email notification when generation finishes.</p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={notifyOnComplete}
+                    onClick={() => {
+                      const next = !notifyOnComplete;
+                      setNotifyOnComplete(next);
+                      void persist({ notifyOnComplete: next });
+                      toast.success(next ? "Completion emails enabled" : "Completion emails paused");
+                    }}
+                    className={`inline-flex h-7 w-12 shrink-0 items-center rounded-full border p-0.5 transition-colors ${
+                      notifyOnComplete
+                        ? "border-accent bg-accent justify-end"
+                        : "border-line bg-bg justify-start"
+                    }`}
+                  >
+                    <span className="h-5 w-5 rounded-full bg-white shadow-sm" />
+                  </button>
                 </div>
               </div>
             </>
