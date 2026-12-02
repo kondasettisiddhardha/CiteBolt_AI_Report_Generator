@@ -477,8 +477,8 @@ def _render_pdf_reportlab(
                         self.notify("TOCEntry", (0, raw_text, page, None))
                 elif style == "Heading2":
                     if not _is_toc_excluded(low):
-                        # List of Figures, List of Tables, Certificate, Acknowledgements, Abstract, References, and Appendices are top-level TOC entries
-                        if any(k in low for k in ["list of figures", "list of tables", "appendix", "certificate", "acknowledgement", "acknowledgment", "abstract", "references"]):
+                        # List of Figures, List of Tables, Certificate, Acknowledgements, Abstract, References, Appendices, and Chapter N headings are top-level bold TOC entries
+                        if any(k in low for k in ["list of figures", "list of tables", "appendix", "certificate", "acknowledgement", "acknowledgment", "abstract", "references"]) or bool(re.match(r"^\s*chapter\s+\d+\b", raw_text, re.IGNORECASE)):
                             self.notify("TOCEntry", (0, raw_text, page, None))
                         elif re.match(r"^\d+\.\d+\.\d+\b", raw_text):
                             self.notify("TOCEntry", (2, raw_text, page, None))

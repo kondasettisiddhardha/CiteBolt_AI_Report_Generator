@@ -285,6 +285,72 @@ def normalize_unicode_punctuation(text: str) -> str:
     return t
 
 
+def split_sentences(text: str) -> list[str]:
+    """Split prose into sentences without breaking after common abbreviations like 'Fig.', 'Dr.', 'e.g.'."""
+    if not text:
+        return []
+    return re.split(
+        r"(?<!\bFig\.)(?<!\bEq\.)(?<!\bSec\.)(?<!\bCh\.)(?<!\bNo\.)(?<!\bDr\.)(?<!\bProf\.)"
+        r"(?<!\bMr\.)(?<!\bMs\.)(?<!\bMrs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\bvs\.)(?<!\bal\.)(?<!\bRef\.)"
+        r"(?<=[.!?])\s+",
+        text,
+    )
+
+
+def _strip_dangling_fig_refs(text: str) -> str:
+    """Remove dangling 'Fig.' tokens that lack a following figure number."""
+    if not text:
+        return text
+    had_trailing_period = text.rstrip().endswith(".")
+    # Clean phrases like ', as visualized in Fig.' or '(see Fig.)'
+    t = re.sub(
+        r"\s*\(\s*(?:see|refer\s+to|shown\s+in|in)?\s*(?:Fig\.|Figure)\s*\)",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    t = re.sub(
+        r",?\s*\b(?:as\s+(?:visualized|shown|depicted|illustrated)\s+in|visualized\s+in|shown\s+in|depicted\s+in|illustrated\s+in|displayed\s+in|see|refer\s+to|in)\s+\**(?:Fig\.|Figure)\**(?!\s*\d)(?=[.,;:)\s]|$)",
+        "",
+        t,
+        flags=re.IGNORECASE,
+    )
+    # Strip any remaining standalone 'Fig.' not followed by digits
+    t = re.sub(r"\bFig\.(?!\s*\d)", "", t)
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    t = re.sub(r"\s+([.,;:])", r"\1", t)
+    t = t.strip()
+    if had_trailing_period and t and t[-1] not in ".!?\":\n]":
+        t += "."
+    return t
+
+
+def is_testing_blank(
+    front_matter: dict[str, Any] | None = None,
+    fact_sheet: str = "",
+    is_citebolt: bool = False,
+) -> bool:
+    """Return True when generic (non-CiteBolt) mode has no testing info supplied."""
+    if is_citebolt:
+        return False
+    fm = front_matter or {}
+    if isinstance(fm, dict) and str(fm.get("tests") or "").strip():
+        return False
+    positive_facts = re.split(r"NOT TRUE\s*/\s*DO NOT WRITE", fact_sheet or "", flags=re.IGNORECASE)[0]
+    pos_low = positive_facts.lower()
+    if "tests: [not specified" in pos_low:
+        return True
+    m_tests = re.search(r"^tests:\s*(.+)$", pos_low, re.MULTILINE)
+    if m_tests:
+        val = m_tests.group(1).strip()
+        if not val or "[not specified" in val or val in ("none", "n/a", "na", "-"):
+            return True
+        return False
+    if any(k in pos_low for k in ["pytest", "unittest", "jest", "vitest", "mocha", "unit test", "testing:"]):
+        return False
+    return True
+
+
 NUMBER_WORDS_RE = (
     r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|"
     r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
@@ -531,7 +597,7 @@ def build_deterministic_data_design_section(
     else:
         display_title = sec_title
 
-    is_citebolt = is_citebolt_project(topic or sec_title, fm)
+    is_citebolt = is_citebolt_project(topic, fm)
     if is_citebolt:
         table_names_str = ", ".join(f"`{t}`" for t in VERIFIED_TABLE_NAMES[:-1]) + f", and `{VERIFIED_TABLE_NAMES[-1]}`"
         rels_str = ", ".join(f"`{rel}`" for rel in VERIFIED_SCHEMA_RELATIONSHIPS)
@@ -572,7 +638,7 @@ def build_deterministic_data_dictionary_section(
     else:
         display_title = sec_title
 
-    is_citebolt = is_citebolt_project(topic or sec_title, fm)
+    is_citebolt = is_citebolt_project(topic, fm)
     if is_citebolt:
         table_rows = "\n".join(
             f"| {t['name']} | {t['columns']} | {t['purpose']} |"
@@ -614,6 +680,7 @@ def build_deterministic_roadmap_section(
     heading_prefix_or_fm: Any = "###",
     topic: str = "",
     front_matter: dict[str, Any] | None = None,
+    fact_sheet: str = "",
 ) -> str:
     if isinstance(heading_prefix_or_fm, dict):
         fm = heading_prefix_or_fm
@@ -627,16 +694,62 @@ def build_deterministic_roadmap_section(
     else:
         display_title = sec_title
 
-    is_citebolt = is_citebolt_project(topic or sec_title, fm)
+    is_citebolt = is_citebolt_project(topic, fm, fact_sheet)
     if is_citebolt:
         scope_para = "The scope of this project encompasses an autonomous multi-agent research report generation system featuring Research, Analysis, and Writer agents coordinated using LangGraph. In-scope capabilities include automated academic literature retrieval via Tavily, structured citation verification, local SQLite persistence with SQLAlchemy, and document export in both ReportLab PDF and DOCX formats. Out of scope for this implementation are multi-tenant cloud deployments, container orchestration, and high-concurrency load testing."
+        ch7_line = "- **Chapter 7 (Software Implementation)** details the implementation of core modules, backend services, API endpoints, and user interface workflows."
     else:
         domain_name, proj_name = extract_domain_and_project(topic or sec_title, fm)
+        positive_facts = re.split(r"NOT TRUE\s*/\s*DO NOT WRITE", fact_sheet or "", flags=re.IGNORECASE)[0]
+        filtered_fact_lines = [
+            ln for ln in positive_facts.splitlines() if "[not specified" not in ln.lower()
+        ]
+        positive_blob = " ".join([
+            topic or "",
+            str(fm.get("technologies", "")),
+            str(fm.get("features", "")),
+            str(fm.get("apiEndpoints", "") or fm.get("mainEndpoints", "")),
+            str(fm.get("databaseTables", "")),
+            *filtered_fact_lines,
+        ]).lower()
+
+        has_api = bool(
+            (fm.get("apiEndpoints") or fm.get("mainEndpoints", "")).strip()
+            or re.search(r"\b(?:api\s+endpoints?|rest\s+api|/api/|fastapi|flask|django|express)\b", positive_blob)
+        )
+        has_backend = bool(
+            has_api or re.search(r"\b(?:backend\s+services?|web\s+server|uvicorn|gunicorn)\b", positive_blob)
+        )
+        has_ui = bool(
+            re.search(
+                r"\b(?:user\s+interface|web\s+interface|frontend|react|vite|tailwind|vue|angular|html|css|gui|dashboard|streamlit|gradio|tkinter)\b",
+                positive_blob,
+            )
+        )
+
         features = fm.get("features", "").strip()
         if features:
             scope_para = f"The scope of this project encompasses {proj_name}, an engineering system in the domain of {domain_name}. In-scope capabilities include {features}. Out of scope for this implementation are multi-tenant cloud deployments, container orchestration, and high-concurrency load testing."
         else:
-            scope_para = f"The scope of this project encompasses {proj_name}, an engineering system in the domain of {domain_name}. In-scope capabilities include core functional workflows, data processing, and user interface interactions. Out of scope for this implementation are multi-tenant cloud deployments, container orchestration, and high-concurrency load testing."
+            caps = ["core functional workflows", "data processing"]
+            if has_api:
+                caps.append("API endpoints")
+            if has_ui:
+                caps.append("user interface interactions")
+            caps_str = ", ".join(caps[:-1]) + f", and {caps[-1]}" if len(caps) > 2 else " and ".join(caps)
+            scope_para = f"The scope of this project encompasses {proj_name}, an engineering system in the domain of {domain_name}. In-scope capabilities include {caps_str}. Out of scope for this implementation are multi-tenant cloud deployments, container orchestration, and high-concurrency load testing."
+
+        ch7_parts = ["core modules"]
+        if has_backend:
+            ch7_parts.append("backend services")
+        if has_api:
+            ch7_parts.append("API endpoints")
+        if has_ui:
+            ch7_parts.append("user interface workflows")
+        if len(ch7_parts) == 1:
+            ch7_parts.append("processing workflows")
+        ch7_str = ", ".join(ch7_parts[:-1]) + f", and {ch7_parts[-1]}" if len(ch7_parts) > 2 else " and ".join(ch7_parts)
+        ch7_line = f"- **Chapter 7 (Software Implementation)** details the implementation of {ch7_str}."
 
     lines = [
         f"{heading_prefix} {display_title}",
@@ -648,11 +761,11 @@ def build_deterministic_roadmap_section(
         "- **Chapter 2 (Literature Survey)** examines existing research, methodologies, and related systems in the domain, highlighting the technical gaps addressed by this work.",
         "- **Chapter 3 (Software Requirements Specification)** details the functional requirements, external interface requirements, and non-functional requirements including performance and security constraints.",
         "- **Chapter 4 (System Design)** presents the high-level and low-level architectural design, component interactions, and data model design.",
-        "- **Chapter 5 (Technical Specifications)** outlines the core technologies, backend and frontend frameworks, persistence layer, and third-party integrations utilized.",
+        "- **Chapter 5 (Technical Specifications)** outlines the core technologies, implementation environment, and supporting tools utilized.",
         "- **Chapter 6 (Project Planning & Scheduling)** describes the project planning, work breakdown structure, timeline milestones, and team responsibilities.",
-        "- **Chapter 7 (Software Implementation)** details the implementation of core modules, backend services, API endpoints, and user interface workflows.",
-        "- **Chapter 8 (Software Testing)** documents the testing strategy, test suite implementation, test cases, and quality verification methodologies.",
-        "- **Chapter 9 (Result and Discussion)** presents the system evaluation, outcomes, and comparative analysis with existing solutions.",
+        ch7_line,
+        "- **Chapter 8 (Software Testing)** documents software verification procedures and quality assurance considerations.",
+        "- **Chapter 9 (Result and Discussion)** presents the system evaluation, outcomes, and comparative analysis.",
         "- **Chapter 10 (Deployment and Maintenance)** outlines the deployment procedures, environment configuration, backup procedures, and operational constraints.",
         "- **Chapter 11 (Conclusion and Future Scope)** summarizes the project achievements, contributions, and avenues for future technical enhancement.",
     ]
@@ -677,7 +790,7 @@ def build_deterministic_installation_section(
     else:
         display_title = sec_title
 
-    is_citebolt = is_citebolt_project(topic or sec_title, fm)
+    is_citebolt = is_citebolt_project(topic, fm)
     if is_citebolt:
         lines = [
             f"{heading_prefix} {display_title}",
@@ -706,13 +819,15 @@ def build_deterministic_installation_section(
 
     install_cmd = fm.get("installCommands", "").strip()
     if install_cmd:
+        cmd_lines = [c.strip() for c in re.split(r"[\r\n;]+|\s*,\s*", install_cmd) if c.strip()]
+        formatted_cmds = "\n".join(cmd_lines)
         lines = [
             f"{heading_prefix} {display_title}",
             "",
             "The installation and execution procedures are conducted using the following commands:",
             "",
             "```bash",
-            install_cmd,
+            formatted_cmds,
             "```",
         ]
         return "\n".join(lines)
@@ -865,7 +980,7 @@ def build_compact_project_fact_sheet(topic: str, context: str, front_matter: dic
     if tests:
         lines.append(f"Tests: {tests}")
     elif not is_citebolt:
-        lines.append("Tests: automated pytest unit tests")
+        lines.append("Tests: [Not specified - do NOT make any testing or test-tool claims]")
 
     install_cmd = fm.get("installCommands", "").strip()
     if install_cmd:
@@ -904,9 +1019,11 @@ def build_compact_project_fact_sheet(topic: str, context: str, front_matter: dic
             "2. Duration blank = no time periods.",
             "3. Unspecified details: write generically or '[Add your <thing> here.]'.",
             "NOT TRUE / DO NOT WRITE (Strictly Forbidden Claims):",
-            "- Do NOT invent database names, external APIs, or frameworks not listed in facts above.",
-            "- Do NOT claim unverified testing coverage or production certifications.",
+            "- Do NOT invent database names, external APIs, module/file names, or frameworks not listed in facts above.",
+            "- Do NOT claim unverified testing coverage, metrics (accuracy/precision/recall/F1), performance numbers, or production certifications.",
         ])
+        if not tests:
+            lines.append("- Testing is NOT specified: make NO testing or verification claims in ANY section.")
     return "\n".join(lines)
 
 
@@ -1039,6 +1156,7 @@ def ensure_unique_figure_and_table_captions(md: str, is_short: bool = False) -> 
     - Formats: placeholder on its own line, followed by caption.
     - Table caption followed by '[Insert table here]'.
     - Splits lines where multiple captions were merged into one.
+    - Updates inline 'Fig. N.M' prose references to match actual renumbered figures and strips broken/dangling references.
     """
     m_ch1 = re.search(r"(?:^|\n)(#\s*Chapter\s+1\b)", md, re.IGNORECASE)
     if m_ch1:
@@ -1060,14 +1178,18 @@ def ensure_unique_figure_and_table_captions(md: str, is_short: bool = False) -> 
             elif not stripped:
                 split_lines.append("")
 
-    out_lines: list[str] = []
+    out_entries: list[tuple[int, int, str, bool]] = []  # (sec_idx, current_ch, line_text, is_caption_or_marker)
     current_ch = 1
+    current_sec_idx = 0
     fig_idx = 1
     tbl_idx = 1
     ch_fig_count = 0
     sec_fig_count = 0
     seen_fig_captions: set[str] = set()
     seen_tbl_captions: set[str] = set()
+    valid_figs_by_ch: dict[int, set[str]] = {}
+    sec_fig_remaps: dict[tuple[int, str], str] = {}
+    ch_fig_remaps: dict[tuple[int, str], str] = {}
     max_figs_per_ch = 2 if is_short else 4
 
     def clean_caption_text(raw: str) -> str:
@@ -1095,18 +1217,21 @@ def ensure_unique_figure_and_table_captions(md: str, is_short: bool = False) -> 
         ch_m = re.match(r"^#\s*Chapter\s+(\d+)", stripped, re.IGNORECASE)
         if ch_m:
             current_ch = int(ch_m.group(1))
+            current_sec_idx += 1
             fig_idx = 1
             tbl_idx = 1
             ch_fig_count = 0
             sec_fig_count = 0
             seen_fig_captions.clear()
             seen_tbl_captions.clear()
-            out_lines.append(line)
+            valid_figs_by_ch.setdefault(current_ch, set())
+            out_entries.append((current_sec_idx, current_ch, line, True))
             continue
 
         if stripped.startswith("## ") or stripped.startswith("### "):
+            current_sec_idx += 1
             sec_fig_count = 0
-            out_lines.append(line)
+            out_entries.append((current_sec_idx, current_ch, line, True))
             continue
 
         diag_m = re.match(r"^>?\s*\[Insert diagram here(?::\s*([^\]]+))?\]", stripped, re.IGNORECASE)
@@ -1114,6 +1239,7 @@ def ensure_unique_figure_and_table_captions(md: str, is_short: bool = False) -> 
             if sec_fig_count >= 1 or ch_fig_count >= max_figs_per_ch:
                 continue
             raw_desc = (diag_m.group(1) or "").strip()
+            old_num_m = re.search(r"(?:Fig\.|Figure)\s*(\d+\.\d+)", raw_desc, re.IGNORECASE)
             desc = clean_caption_text(raw_desc)
             if is_junk_caption(desc):
                 continue
@@ -1122,24 +1248,31 @@ def ensure_unique_figure_and_table_captions(md: str, is_short: bool = False) -> 
                 continue
             seen_fig_captions.add(desc_key)
 
-            diag_label = f"Fig. {current_ch}.{fig_idx}"
+            new_num = f"{current_ch}.{fig_idx}"
+            diag_label = f"Fig. {new_num}"
             fig_idx += 1
             ch_fig_count += 1
             sec_fig_count += 1
+            valid_figs_by_ch.setdefault(current_ch, set()).add(new_num)
+            if old_num_m:
+                old_num = old_num_m.group(1)
+                sec_fig_remaps[(current_sec_idx, old_num)] = new_num
+                ch_fig_remaps[(current_ch, old_num)] = new_num
 
-            out_lines.append(f"[Insert diagram here: {diag_label} - {desc}]")
-            out_lines.append("")
-            out_lines.append(f"{diag_label}: {desc}")
-            out_lines.append("")
+            out_entries.append((current_sec_idx, current_ch, f"[Insert diagram here: {diag_label} - {desc}]", True))
+            out_entries.append((current_sec_idx, current_ch, "", True))
+            out_entries.append((current_sec_idx, current_ch, f"{diag_label}: {desc}", True))
+            out_entries.append((current_sec_idx, current_ch, "", True))
             continue
 
-        fig_cap_m = re.match(r"^(?:Fig\.|Figure)\s+\d+(?:\.\d+)?[:\s\-]+(.*)", stripped, re.IGNORECASE)
+        fig_cap_m = re.match(r"^(?:Fig\.|Figure)\s+(\d+(?:\.\d+)?)[:\s\-]+(.*)", stripped, re.IGNORECASE)
         if fig_cap_m and not stripped.lower().startswith(("as shown", "refer to", "in fig", "see fig")):
-            if out_lines and out_lines[-1].startswith("Fig. "):
+            if out_entries and out_entries[-1][2].startswith("Fig. "):
                 continue
             if sec_fig_count >= 1 or ch_fig_count >= max_figs_per_ch:
                 continue
-            desc = clean_caption_text(fig_cap_m.group(1))
+            old_num = fig_cap_m.group(1)
+            desc = clean_caption_text(fig_cap_m.group(2))
             if is_junk_caption(desc):
                 continue
             desc_key = desc.lower()
@@ -1147,15 +1280,20 @@ def ensure_unique_figure_and_table_captions(md: str, is_short: bool = False) -> 
                 continue
             seen_fig_captions.add(desc_key)
 
-            diag_label = f"Fig. {current_ch}.{fig_idx}"
+            new_num = f"{current_ch}.{fig_idx}"
+            diag_label = f"Fig. {new_num}"
             fig_idx += 1
             ch_fig_count += 1
             sec_fig_count += 1
+            valid_figs_by_ch.setdefault(current_ch, set()).add(new_num)
+            if "." in old_num:
+                sec_fig_remaps[(current_sec_idx, old_num)] = new_num
+                ch_fig_remaps[(current_ch, old_num)] = new_num
 
-            out_lines.append(f"[Insert diagram here: {diag_label} - {desc}]")
-            out_lines.append("")
-            out_lines.append(f"{diag_label}: {desc}")
-            out_lines.append("")
+            out_entries.append((current_sec_idx, current_ch, f"[Insert diagram here: {diag_label} - {desc}]", True))
+            out_entries.append((current_sec_idx, current_ch, "", True))
+            out_entries.append((current_sec_idx, current_ch, f"{diag_label}: {desc}", True))
+            out_entries.append((current_sec_idx, current_ch, "", True))
             continue
 
         tbl_cap_m = re.match(r"^Table\s+\d+(?:\.\d+)?[:\s\-–—]+(.*)", stripped, re.IGNORECASE)
@@ -1170,8 +1308,8 @@ def ensure_unique_figure_and_table_captions(md: str, is_short: bool = False) -> 
 
             tbl_label = f"Table {current_ch}.{tbl_idx}"
             tbl_idx += 1
-            out_lines.append(f"{tbl_label}: {desc}")
-            out_lines.append("")
+            out_entries.append((current_sec_idx, current_ch, f"{tbl_label}: {desc}", True))
+            out_entries.append((current_sec_idx, current_ch, "", True))
             # Check if a markdown table follows in subsequent lines
             has_table_following = False
             for future_line in split_lines[line_idx + 1:line_idx + 8]:
@@ -1184,14 +1322,66 @@ def ensure_unique_figure_and_table_captions(md: str, is_short: bool = False) -> 
                 if f_str.startswith("#") or re.match(r"^(?:Fig\.|Figure|Table)\s+\d", f_str, re.IGNORECASE):
                     break
             if not has_table_following:
-                out_lines.append("[Insert table here]")
-                out_lines.append("")
+                out_entries.append((current_sec_idx, current_ch, "[Insert table here]", True))
+                out_entries.append((current_sec_idx, current_ch, "", True))
             continue
 
         if stripped == "[Insert table here]":
             continue
 
-        out_lines.append(line)
+        out_entries.append((current_sec_idx, current_ch, line, False))
+
+    # Pass 2: reconcile inline prose figure references with real renumbered figures and clean dangling Fig.
+    out_lines: list[str] = []
+    for s_idx, ch_num, line_text, is_marker in out_entries:
+        if is_marker or not line_text.strip() or line_text.strip().startswith("|"):
+            out_lines.append(line_text)
+            continue
+
+        cleaned = _strip_dangling_fig_refs(line_text)
+
+        def _rewrite_fig_ref(m: re.Match[str]) -> str:
+            ref_num = m.group(2)
+            ref_ch = int(ref_num.split(".")[0])
+            if (s_idx, ref_num) in sec_fig_remaps:
+                return f"Fig. {sec_fig_remaps[(s_idx, ref_num)]}"
+            if ref_ch == ch_num and (ch_num, ref_num) in ch_fig_remaps:
+                return f"Fig. {ch_fig_remaps[(ch_num, ref_num)]}"
+            return f"Fig. {ref_num}"
+
+        cleaned = re.sub(r"\b(Fig\.|Figure)\s+(\d+\.\d+)\b", _rewrite_fig_ref, cleaned, flags=re.IGNORECASE)
+
+        # Strip references to non-existent figures in that chapter
+        def _strip_missing_fig(m: re.Match[str]) -> str:
+            ref_num = m.group(1)
+            ref_ch = int(ref_num.split(".")[0])
+            if ref_num not in valid_figs_by_ch.get(ref_ch, set()):
+                return ""
+            return m.group(0)
+
+        # Remove parenthetical missing refs like '(see Fig. 9.3)' or '(Fig. 9.3)'
+        cleaned = re.sub(
+            r"\s*\(\s*(?:see|refer\s+to|shown\s+in)?\s*\**Fig\.\s*(\d+\.\d+)\**\s*\)",
+            lambda m: "" if m.group(1) not in valid_figs_by_ch.get(int(m.group(1).split(".")[0]), set()) else m.group(0),
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        # Remove trailing clause missing refs like ', as visualized in Fig. 9.3' or 'in **Fig. 9.3**'
+        cleaned = re.sub(
+            r",?\s*\b(?:as\s+(?:visualized|shown|depicted|illustrated)\s+in|visualized\s+in|shown\s+in|depicted\s+in|illustrated\s+in|displayed\s+in|see|refer\s+to|in)\s+\**Fig\.\s*(\d+\.\d+)\**",
+            lambda m: "" if m.group(1) not in valid_figs_by_ch.get(int(m.group(1).split(".")[0]), set()) else m.group(0),
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        # Remove any remaining non-existent Fig. X.Y tokens so invalid figure numbers never survive
+        cleaned = re.sub(
+            r"\s*\**Fig\.\s*(\d+\.\d+)\**",
+            lambda m: "" if m.group(1) not in valid_figs_by_ch.get(int(m.group(1).split(".")[0]), set()) else m.group(0),
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = _strip_dangling_fig_refs(cleaned).strip() if line_text.strip() else line_text
+        out_lines.append(cleaned)
 
     res = (front_matter_part + "\n".join(out_lines)).strip()
     res = re.sub(r"\n{3,}", "\n\n", res)
@@ -1508,8 +1698,10 @@ def is_dangling_fragment(s: str) -> bool:
     # Dangling sentence starters: drop if a paragraph/sentence starts with "It also", "The chapter also", "This section also"
     if re.search(r"^(?:It\s+also\b|The chapter also\b|This section also\b|The section also\b)", s_clean, re.IGNORECASE):
         return True
-    # Dangling bare N.M. tokens at end (e.g. "4.2." or "10.3.")
-    if re.search(r"\b\d+\.\d+\.?\s*$", s_clean):
+    # Dangling bare N.M. tokens at end (e.g. "4.2." or "10.3."), but never "Fig. 9.1." / "Table 7.1."
+    if re.search(r"\b\d+\.\d+\.?\s*$", s_clean) and not re.search(
+        r"\b(?:Fig\.|Figure|Table|Eq\.|Section)\s+\d+\.\d+\.?\s*$", s_clean, re.IGNORECASE
+    ):
         return True
     return False
 
@@ -1679,7 +1871,7 @@ def _clean_single_section_dangling(text: str) -> str:
         if before_dangling or after_dangling:
             valid_before: list[str] = []
             if before:
-                sents = re.split(r"(?<=[.!?])\s+", before)
+                sents = split_sentences(before)
                 valid_before = [s.strip() for s in sents if s.strip() and not is_dangling_fragment(s)]
             if valid_before:
                 cleaned_paras.append(" ".join(valid_before))
@@ -1687,7 +1879,7 @@ def _clean_single_section_dangling(text: str) -> str:
                 cleaned_paras.append(ph)
             valid_after: list[str] = []
             if after:
-                sents_after = re.split(r"(?<=[.!?])\s+", after)
+                sents_after = split_sentences(after)
                 valid_after = [s.strip() for s in sents_after if s.strip() and not is_dangling_fragment(s)]
             if valid_after:
                 cleaned_paras.append(" ".join(valid_after))
@@ -1946,9 +2138,11 @@ def filter_grounded_college_section(
     clean_sec_title = re.sub(r"^\d+(?:\.\d+)*\s*", "", sec_title).strip()
     norm_sec = sec_title.lower()
     facts_lower = fact_sheet.lower() if fact_sheet else ""
-    is_citebolt = is_citebolt_project(topic or sec_title, fm, fact_sheet)
+    is_citebolt = is_citebolt_project(topic, fm, fact_sheet)
     positive_facts = re.split(r"NOT TRUE\s*/\s*DO NOT WRITE", fact_sheet, flags=re.IGNORECASE)[0]
+    pos_low = positive_facts.lower()
     allowed_tokens = build_allowed_tokens_set(positive_facts=positive_facts, is_citebolt=is_citebolt)
+    tests_blank = is_testing_blank(fm, fact_sheet, is_citebolt=is_citebolt)
 
     sec_md = normalize_unicode_punctuation(sec_md)
 
@@ -1959,7 +2153,7 @@ def filter_grounded_college_section(
 
     # Deterministic Roadmap for Section 1.5 (Task 2 Item 3)
     if re.search(r"^1\.5\b", sec_title):
-        return build_deterministic_roadmap_section(sec_title, heading_prefix, topic=topic, front_matter=fm)
+        return build_deterministic_roadmap_section(sec_title, heading_prefix, topic=topic, front_matter=fm, fact_sheet=fact_sheet)
 
     # Deterministic Data Design for Section 4.6 (Item 6)
     if re.search(r"^4\.6\s+data\s+design\b", sec_title, re.IGNORECASE) or norm_sec == "4.6 data design":
@@ -1980,6 +2174,12 @@ def filter_grounded_college_section(
     # Deterministic Data Dictionary for Section 7.3 (Item 5 / 8)
     if re.search(r"^7\.3\b", sec_title) or (actual_ch_num == 7 and "data dictionary" in norm_sec):
         return build_deterministic_data_dictionary_section(sec_title, heading_prefix, topic=topic, front_matter=fm)
+
+    # Chapter 8 with blank Testing in generic mode -> placeholder (no invented test claims)
+    if tests_blank and actual_ch_num == 8:
+        if heading_prefix == "#" and re.match(r"^chapter\s+\d+\b", sec_title.strip(), re.IGNORECASE):
+            return f"# {sec_title}"
+        return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
     # Section 9.4: User feedback must be placeholder unless feedback was supplied in facts
     if any(k in norm_sec for k in ["9.4", "user feedback"]):
@@ -2008,24 +2208,32 @@ def filter_grounded_college_section(
 
     # Sections 10.5, 10.6, 10.7 matching headings (Task 2 Item 6)
     if re.search(r"^10\.5\b", sec_title):
-        return f"""{heading_prefix} {sec_title}
+        if is_citebolt:
+            return f"""{heading_prefix} {sec_title}
 
 System maintenance is performed through manual process restarts following code changes or configuration updates. The FastAPI backend running via Uvicorn and the Vite frontend development server are restarted directly from the terminal, without automated process supervisors or container orchestration."""
+        return f"{heading_prefix} {sec_title}\n\n[Add your Maintenance procedures here.]"
 
     if re.search(r"^10\.6\b", sec_title):
-        db_file = get_verified_db_filename()
-        db_str = f"the SQLite database file (`{db_file}`)" if db_file != "the SQLite database file" else "the SQLite database file"
-        return f"""{heading_prefix} {sec_title}
+        if is_citebolt:
+            db_file = get_verified_db_filename()
+            db_str = f"the SQLite database file (`{db_file}`)" if db_file != "the SQLite database file" else "the SQLite database file"
+            return f"""{heading_prefix} {sec_title}
 
 Database backup and recovery is conducted by creating direct filesystem copies of {db_str}. In the event of data corruption or migration requirements, recovery is achieved by restoring the copied database file while the backend service is halted, ensuring database file integrity."""
+        return f"{heading_prefix} {sec_title}\n\n[Add your Backup and Recovery procedures here.]"
 
     if re.search(r"^10\.7\b", sec_title):
-        return f"""{heading_prefix} {sec_title}
+        if is_citebolt:
+            return f"""{heading_prefix} {sec_title}
 
 Deployment challenges primarily center on managing external API rate limits and quotas for LLM inference and web search services. Operating as a local-only deployment mitigates cloud hosting overhead and network ingress risks while restricting service availability to the local workstation."""
+        return f"{heading_prefix} {sec_title}\n\n[Add your Challenges During Deployment here.]"
 
     # Chapter 2 must be 100% placeholders unless the user supplied related-work text
     if actual_ch_num == 2 and not ("relatedwork" in facts_lower or "related work" in facts_lower):
+        if heading_prefix == "#" and re.match(r"^chapter\s+\d+\b", sec_title.strip(), re.IGNORECASE):
+            return f"# {sec_title}"
         return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
     if not sec_md:
@@ -2080,7 +2288,28 @@ Deployment challenges primarily center on managing external API rate limits and 
         if not stripped:
             continue
 
-        if stripped.startswith("#") or stripped.startswith("[Insert ") or stripped.startswith("|") or stripped == "[Insert table here]":
+        if stripped.startswith("#") or stripped.startswith("|") or stripped == "[Insert table here]":
+            out_lines.append(line)
+            continue
+
+        if stripped.startswith("[Insert "):
+            if not is_citebolt and stripped.lower().startswith("[insert diagram here"):
+                diag_low = stripped.lower()
+                diag_chart_pats = [
+                    (r"\bheat[\s-]*maps?\b", ["heatmap", "heat-map", "heat map"]),
+                    (r"\bbar[\s-]*charts?\b", ["bar chart", "bar-chart", "barchart"]),
+                    (r"\bconfusion[\s-]*matri(?:x|ces)\b", ["confusion matrix", "confusion-matrix"]),
+                    (r"\bpie[\s-]*charts?\b", ["pie chart"]),
+                    (r"\bscatter[\s-]*plots?\b", ["scatter plot"]),
+                    (r"\bline[\s-]*charts?\b", ["line chart"]),
+                    (r"\bhistograms?\b", ["histogram"]),
+                    (r"\bbox[\s-]*plots?\b", ["box plot"]),
+                    (r"\broc[\s-]*curves?\b", ["roc curve", "roc"]),
+                ]
+                if any(re.search(pat, diag_low) and not any(k in pos_low for k in kws) for pat, kws in diag_chart_pats):
+                    continue
+                if tests_blank and re.search(r"\btest(?:ing)?\b", diag_low):
+                    continue
             out_lines.append(line)
             continue
 
@@ -2089,12 +2318,12 @@ Deployment challenges primarily center on managing external API rate limits and 
             out_lines.append(line)
             continue
 
-        sentences = re.split(r"(?<=[.!?])\s+", stripped)
+        sentences = split_sentences(stripped)
         kept_sentences: list[str] = []
         first_dropped = False
 
         for sent_idx, sent in enumerate(sentences):
-            sent = sent.strip()
+            sent = _strip_dangling_fig_refs(sent.strip())
             # Strip leading dangling punctuation on sentence
             sent = re.sub(r"^[\)\.\,\;\:]+\s*", "", sent)
             if not sent:
@@ -2110,6 +2339,154 @@ Deployment challenges primarily center on managing external API rate limits and 
                 if sent_idx == 0:
                     first_dropped = True
                 continue
+
+            # Drop writer-instruction sentences (e.g. "Use a simple class diagram to show attributes...")
+            if re.match(
+                r"^(?:Use|Create|Draw|Sketch|Design|Add|Include|Show|Represent|Write|Provide)\s+"
+                r"(?:a|an|the)?\s*(?:simple\s+|basic\s+|high-level\s+|detailed\s+)?"
+                r"(?:class|sequence|use[- ]case|activity|component|deployment|er|entity[- ]relationship|state|uml|architecture|data[- ]flow|block)\s+diagram\b",
+                sent.strip(),
+                flags=re.IGNORECASE,
+            ) or re.search(
+                r"\b(?:use|draw|create|sketch)\s+(?:a|an)\s+[^.\n]*\bdiagram\s+to\s+(?:show|illustrate|depict|represent)\b",
+                s_low,
+            ):
+                logger.info("Grounding filter dropped in [%s]: %s (reason: writer instruction text)", sec_title, sent)
+                if sent_idx == 0:
+                    first_dropped = True
+                continue
+
+            # If Testing is blank in generic mode, make NO test claims anywhere (1.x, 3.x-10.1)
+            if tests_blank:
+                has_test_claim = bool(
+                    re.search(
+                        r"\b(?:pytest|unittest|unit[- ]tests?|integration[- ]tests?|system\s+tests?|test[- ]driven|"
+                        r"test\s+suites?|test\s+cases?|test\s+plans?|test\s+strategy|test\s+execution|"
+                        r"test\s+environment|testing\s+objectives?|regression\s+detection|unit[- ]tested|"
+                        r"automated\s+tests?|mocked\s+llm|mocked\s+search)\b",
+                        s_low,
+                    )
+                    or re.search(
+                        r"\btests?\s+(?:validate|verify|assert|confirm|check|exercise|cover|include|run|ensure|load|focus)\b",
+                        s_low,
+                    )
+                    or re.search(
+                        r"\b(?:validated|verified|tested)\s+(?:by|via|using|with)\s+(?:automated\s+)?(?:\w+\s+)?tests?\b",
+                        s_low,
+                    )
+                )
+                if has_test_claim:
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: test claim when Testing is blank)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
+
+            # Generic-mode strict grounding rules for unverified claims not in facts (Item 3)
+            if not is_citebolt:
+                # 1. Ungrounded module / file names (e.g. data_loader.py, visualizer.py)
+                file_matches = re.findall(
+                    r"\b([a-zA-Z_][a-zA-Z0-9_.-]*\.(?:py|ts|tsx|js|jsx|java|cpp|go|rs|rb|php|sh|bat|yaml|yml|toml|ini|cfg|env))\b",
+                    sent,
+                )
+                if any(fn.lower() not in pos_low for fn in file_matches):
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: ungrounded module/file name)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
+
+                # 2. Ungrounded backticked method calls / code identifiers (e.g. `load()`, `df`)
+                bt_tokens = re.findall(r"`([^`\n]+)`", sent)
+                if bt_tokens:
+                    ungrounded_bt = False
+                    for tok in bt_tokens:
+                        t_low = tok.strip().lower()
+                        if not t_low:
+                            continue
+                        if t_low in pos_low:
+                            continue
+                        if re.search(r"\(\)\s*$", t_low) or (
+                            not t_low.startswith("/api/")
+                            and t_low not in {"csv", "json", "pdf", "docx", "http", "https"}
+                        ):
+                            ungrounded_bt = True
+                            break
+                    if ungrounded_bt:
+                        logger.info("Grounding filter dropped in [%s]: %s (reason: ungrounded code identifier)", sec_title, sent)
+                        if sent_idx == 0:
+                            first_dropped = True
+                        continue
+
+                # 3. Specific chart types unless supplied in facts
+                chart_checks = [
+                    (r"\bheat[\s-]*maps?\b", ["heatmap", "heat-map", "heat map"]),
+                    (r"\bbar[\s-]*charts?\b", ["bar chart", "bar-chart", "barchart"]),
+                    (r"\bconfusion[\s-]*matri(?:x|ces)\b", ["confusion matrix", "confusion-matrix"]),
+                    (r"\bpie[\s-]*charts?\b", ["pie chart"]),
+                    (r"\bscatter[\s-]*plots?\b", ["scatter plot"]),
+                    (r"\bline[\s-]*charts?\b", ["line chart"]),
+                    (r"\bhistograms?\b", ["histogram"]),
+                    (r"\bbox[\s-]*plots?\b", ["box plot"]),
+                    (r"\broc[\s-]*curves?\b", ["roc curve", "roc"]),
+                    (r"\btrend[\s-]*charts?\b", ["trend chart"]),
+                ]
+                if any(re.search(pat, s_low) and not any(k in pos_low for k in kws) for pat, kws in chart_checks):
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: ungrounded chart type)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
+
+                # 4. Ungrounded performance claims
+                if (
+                    (re.search(r"\bwithin\s+(?:a\s+few\s+)?(?:milli)?seconds?\b", s_low) and "millisecond" not in pos_low and "within" not in pos_low)
+                    or (re.search(r"\bscales?\s+linearly\b|\blinear\s+scaling\b", s_low) and "scales linearly" not in pos_low and "linear" not in pos_low)
+                    or (re.search(r"\btypical\s+(?:development\s+)?laptop\b", s_low) and "laptop" not in pos_low)
+                ):
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: ungrounded performance claim)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
+
+                # 5. Ungrounded evaluation metrics (accuracy, precision, recall, F1)
+                metric_checks = [
+                    (r"\b(?:balanced\s+)?accuracy\b", ["accuracy"]),
+                    (r"\bprecision\b", ["precision"]),
+                    (r"\brecall\b", ["recall"]),
+                    (r"\bf1(?:[\s-]*score)?\b", ["f1"]),
+                    (r"\broc[\s-]*auc\b", ["roc-auc", "roc auc", "auc"]),
+                    (r"\b(?:rmse|mae|mse)\b", ["rmse", "mae", "mse"]),
+                ]
+                if any(re.search(pat, s_low) and not any(k in pos_low for k in kws) for pat, kws in metric_checks):
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: ungrounded metric)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
+
+                # 6. Ungrounded security tests (path traversal, static analysis, etc.)
+                security_checks = [
+                    (r"\bpath\s+traversal\b", ["path traversal"]),
+                    (r"\bstatic\s+(?:code\s+)?analysis\b", ["static analysis", "static code analysis"]),
+                    (r"\bunsafe\s+imports?\b", ["unsafe import"]),
+                    (r"\bpenetration\s+test(?:s|ing)?\b", ["penetration test"]),
+                    (r"\bvulnerability\s+scan(?:s|ning)?\b", ["vulnerability scan"]),
+                    (r"\b(?:sql\s+injection|xss|csrf)\b", ["sql injection", "xss", "csrf"]),
+                ]
+                if any(re.search(pat, s_low) and not any(k in pos_low for k in kws) for pat, kws in security_checks):
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: ungrounded security test claim)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
+
+                # 7. Do not state unprovided pytest/test tool when user supplied a different test description
+                if "pytest" in s_low and "pytest" not in pos_low:
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: ungrounded pytest tool)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
+                if "mocked llm" in s_low and "mocked llm" not in pos_low:
+                    logger.info("Grounding filter dropped in [%s]: %s (reason: ungrounded mocked llm)", sec_title, sent)
+                    if sent_idx == 0:
+                        first_dropped = True
+                    continue
 
             # Core functionality claims forbidden
             if re.search(r"\bcore\s+functionality\b", s_low):
@@ -2163,7 +2540,9 @@ Deployment challenges primarily center on managing external API rate limits and 
                 if sent_idx == 0:
                     first_dropped = True
                 continue
-            if re.search(r"\b\d+\.\d+\.?\s*$", sent.strip()):
+            if re.search(r"\b\d+\.\d+\.?\s*$", sent.strip()) and not re.search(
+                r"\b(?:Fig\.|Figure|Table|Eq\.|Section)\s+\d+\.\d+\.?\s*$", sent.strip(), re.IGNORECASE
+            ):
                 logger.info("Grounding filter dropped in [%s]: %s (reason: dangling bare number token)", sec_title, sent)
                 if sent_idx == 0:
                     first_dropped = True
@@ -2172,14 +2551,15 @@ Deployment challenges primarily center on managing external API rate limits and 
             # Remove specific test numbers from all sections except 8.5 (Item 2)
             # Match number words ("fourteen", "fourty-two"...) as well as digits
             test_phrase_pattern = rf"\b{NUMBER_WORDS_RE}\s+(?:(?:automated\s+)?pytest\s+)?(?:unit\s+)?tests?\b"
+            test_label = "automated pytest unit tests" if (is_citebolt or "pytest" in pos_low) else "automated unit tests"
             if not any(k in norm_sec for k in ["8.5"]):
                 if re.search(test_phrase_pattern, sent, re.IGNORECASE):
-                    sent = re.sub(test_phrase_pattern, "automated pytest unit tests", sent, flags=re.IGNORECASE)
+                    sent = re.sub(test_phrase_pattern, test_label, sent, flags=re.IGNORECASE)
                     s_low = sent.lower()
             else:
                 cnt = get_verified_test_count()
                 if re.search(test_phrase_pattern, sent, re.IGNORECASE):
-                    sent = re.sub(test_phrase_pattern, f"{cnt} automated pytest unit tests", sent, flags=re.IGNORECASE)
+                    sent = re.sub(test_phrase_pattern, f"{cnt} {test_label}", sent, flags=re.IGNORECASE)
                     s_low = sent.lower()
 
             # Whitelist grounding filter for chapters 3-11 (Item 1)
@@ -2559,7 +2939,7 @@ The implementation centers on three primary subsystems: the authentication modul
     # Section 8.1: Testing Strategy / Overview (Item 2 & Item 3)
     if re.search(r"^8\.1\b", sec_title) or (actual_ch_num == 8 and "overview" in norm_sec and "testing" in norm_sec):
         if not has_body_text or words_remaining < min_words:
-            if facts_lower:
+            if is_citebolt and facts_lower:
                 return f"""{heading_prefix} {sec_title}
 
 The testing strategy focuses on automated pytest unit tests that check college-report generation quality and formatting using mocked LLM and search responses. External dependencies, including LLM inference and web search endpoints, are mocked to ensure deterministic and reproducible test execution."""
@@ -2568,14 +2948,16 @@ The testing strategy focuses on automated pytest unit tests that check college-r
     # Section 8.2: Test Objectives (Item 3: no count here, write automated pytest unit tests)
     if re.search(r"^8\.2\b", sec_title) or (actual_ch_num == 8 and "objective" in norm_sec):
         if not has_body_text or words_remaining < min_words:
-            return f"""{heading_prefix} {sec_title}
+            if is_citebolt:
+                return f"""{heading_prefix} {sec_title}
 
 The test suite consists of automated pytest unit tests that check college-report generation quality and formatting using mocked LLM and search responses. Testing verifies report structure, caption normalization, table schemas, and grounding constraints without invoking live external APIs."""
+            return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
     # Section 8.4: Integration Testing (Item 2)
     if re.search(r"^8\.4\b", sec_title) or (actual_ch_num == 8 and "integration" in norm_sec):
         if not has_body_text or words_remaining < min_words:
-            if facts_lower:
+            if is_citebolt and facts_lower:
                 return f"""{heading_prefix} {sec_title}
 
 Integration testing verifies the interaction between agent pipeline nodes and document export handlers using mocked LLM and search responses. Tests validate that agent state transitions produce well-formed section content and that document compilation correctly translates markdown into PDF and DOCX outputs without format corruption."""
@@ -2601,9 +2983,11 @@ Integration testing verifies the interaction between agent pipeline nodes and do
     # Section 9.5: Testing Results fallback (Item 2 & Item 3)
     if any(k in norm_sec for k in ["9.5", "test result", "validation result"]):
         if not has_body_text or words_remaining < min_words:
-            return f"""{heading_prefix} {sec_title}
+            if is_citebolt:
+                return f"""{heading_prefix} {sec_title}
 
 Automated pytest unit tests were executed with mocked LLM and search responses to evaluate college-report generation quality and formatting constraints. All test assertions completed deterministically without network access."""
+            return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
     # Section 10.1: Deployment Overview (Item 2)
     if re.search(r"^10\.1\b", sec_title) or (actual_ch_num == 10 and "introduction" in norm_sec):
@@ -2670,15 +3054,16 @@ The CiteBolt system is deployed locally on a single machine utilizing a FastAPI 
             else:
                 chapter_summaries = {
                     1: "This chapter presented the foundational overview of the project, including the domain background, core objectives, scope boundaries, and document structure.",
-                    3: "This chapter detailed the software requirements specification, establishing functional interface expectations, user characteristics, and non-functional performance constraints.",
-                    4: "This chapter outlined the system design, detailing high-level architectural layers, low-level component interactions, and data models.",
-                    5: "This chapter specified the technical stack, encompassing core backend frameworks, frontend tooling, persistence mechanisms, and third-party integrations.",
+                    3: "This chapter detailed the software requirements specification, establishing functional interface expectations, user characteristics, and non-functional constraints.",
+                    4: "This chapter outlined the system design, detailing high-level architectural layers, component interactions, and data models.",
+                    5: "This chapter specified the technical stack, software dependencies, and system requirements.",
                     6: "This chapter described project planning, scheduling timelines, work breakdown structures, and development responsibilities.",
-                    7: "This chapter reviewed the software implementation, detailing core modules, subsystem interactions, and persistent data tables.",
-                    8: "This chapter documented the testing strategy, automated unit test verification, and quality standards established for report generation.",
-                    9: "This chapter evaluated the system results, discussing output generation characteristics and execution observations.",
+                    7: "This chapter reviewed the software implementation, detailing core modules and system workflows.",
+                    9: "This chapter evaluated the system results and engineering observations.",
                     10: "This chapter summarized deployment procedures, installation processes, backup routines, and operational constraints.",
                 }
+                if not tests_blank:
+                    chapter_summaries[8] = "This chapter documented software testing procedures and verification standards established for the system."
             if actual_ch_num in chapter_summaries:
                 return f"{heading_prefix} {sec_title}\n\n{chapter_summaries[actual_ch_num]}"
             return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
@@ -2687,6 +3072,16 @@ The CiteBolt system is deployed locally on a single machine utilizing a FastAPI 
         return f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
 
     return result
+
+
+def _balance_trailing_parens(val: str) -> str:
+    """Close an unclosed trailing opening parenthesis, e.g. 'Engineering (AI & ML' -> 'Engineering (AI & ML)'."""
+    if not val:
+        return val
+    diff = val.count("(") - val.count(")")
+    if diff > 0:
+        return val + (")" * diff)
+    return val
 
 
 def normalize_department_and_university(dept_raw: str, univ_raw: str) -> tuple[str, str, bool]:
@@ -2733,7 +3128,7 @@ def normalize_department_and_university(dept_raw: str, univ_raw: str) -> tuple[s
             univ = dept
             dept = ""
 
-    return dept, univ, is_mixed_up
+    return _balance_trailing_parens(dept), _balance_trailing_parens(univ), is_mixed_up
 
 
 def format_front_matter_section(
@@ -2955,13 +3350,19 @@ def format_front_matter_section(
     return None
 
 
-def synthesize_academic_abstract(proj_name: str, domain_name: Any = "AI Research Assistant", facts: str = "", is_citebolt: bool | None = None) -> str:
+def synthesize_academic_abstract(
+    proj_name: str,
+    domain_name: Any = "AI Research Assistant",
+    facts: str = "",
+    is_citebolt: bool | None = None,
+    front_matter: dict[str, Any] | None = None,
+) -> str:
     """Synthesize a grounded academic abstract describing only what was built and what tests check."""
     if isinstance(domain_name, dict):
         domain_name = domain_name.get("domain", "") or "AI Research Assistant"
     domain_str = str(domain_name).strip() or "AI Research Assistant"
     if is_citebolt is None:
-        is_citebolt = is_citebolt_project(proj_name, fact_sheet=facts)
+        is_citebolt = is_citebolt_project(proj_name, front_matter=front_matter, fact_sheet=facts)
 
     if is_citebolt:
         return (
@@ -2975,14 +3376,28 @@ def synthesize_academic_abstract(proj_name: str, domain_name: Any = "AI Research
             f"System verification is conducted through automated pytest unit tests with mocked LLM and search responses."
         )
 
-    return (
-        f"This project presents the design, architecture, and implementation of {proj_name}, "
-        f"an engineering software system in the domain of {domain_str}. "
-        f"The application provides structured operational workflows, data processing capabilities, "
-        f"and user-oriented presentation interfaces. The system architecture is organized into modular "
-        f"components to ensure separation of concerns, reliable data management, and operational maintainability. "
-        f"System verification is conducted through automated pytest unit tests with mocked LLM and search responses."
+    positive_facts = re.split(r"NOT TRUE\s*/\s*DO NOT WRITE", facts or "", flags=re.IGNORECASE)[0]
+    tech_m = re.search(r"^Technologies:\s*(.+)$", positive_facts, re.MULTILINE | re.IGNORECASE)
+    tech_str = tech_m.group(1).strip() if tech_m and "[not specified" not in tech_m.group(1).lower() else ((front_matter or {}).get("technologies", "").strip())
+    feat_m = re.search(r"^System Features:\s*(.+)$", positive_facts, re.MULTILINE | re.IGNORECASE)
+    feat_str = feat_m.group(1).strip() if feat_m and "[not specified" not in feat_m.group(1).lower() else ((front_matter or {}).get("features", "").strip())
+
+    parts = [
+        f"This project presents the design and implementation of {proj_name}, an engineering software system in the domain of {domain_str}."
+    ]
+    if feat_str:
+        parts.append(f"The system focuses on {feat_str}.")
+    if tech_str:
+        parts.append(f"The implementation utilizes {tech_str}.")
+    parts.append(
+        "The architecture organizes operational workflows into modular components to support structured execution and maintainability."
     )
+    if not is_testing_blank(front_matter, facts, is_citebolt=False):
+        tests_m = re.search(r"^Tests:\s*(.+)$", positive_facts, re.MULTILINE | re.IGNORECASE)
+        test_desc = tests_m.group(1).strip() if tests_m else ((front_matter or {}).get("tests", "").strip())
+        if test_desc and "[not specified" not in test_desc.lower():
+            parts.append(f"System verification is conducted using {test_desc}.")
+    return " ".join(parts)
 
 
 def filter_grounded_college_abstract(
@@ -2990,16 +3405,28 @@ def filter_grounded_college_abstract(
     proj_name: str = "CiteBolt",
     domain_name: Any = "AI Research Assistant",
     fact_sheet: str = "",
+    front_matter: dict[str, Any] | None = None,
 ) -> str:
     """Normalize unicode, filter banned claims, and ensure the test sentence in abstract is strictly compliant."""
     if isinstance(domain_name, dict):
         domain_name = domain_name.get("domain", "") or "AI Research Assistant"
     domain_str = str(domain_name).strip() or "AI Research Assistant"
-    is_citebolt = is_citebolt_project(proj_name, fact_sheet=fact_sheet)
+    is_citebolt = is_citebolt_project(proj_name, front_matter=front_matter, fact_sheet=fact_sheet)
+    positive_facts = re.split(r"NOT TRUE\s*/\s*DO NOT WRITE", fact_sheet or "", flags=re.IGNORECASE)[0]
+    pos_low = positive_facts.lower()
+    if front_matter and isinstance(front_matter, dict):
+        fm_extra = " ".join(
+            str(front_matter.get(k) or "")
+            for k in ("technologies", "features", "tests", "databaseTables", "apiEndpoints", "mainEndpoints", "installCommands")
+        ).lower()
+        pos_low = f"{pos_low} {fm_extra}".strip()
+    tests_blank = is_testing_blank(front_matter, fact_sheet, is_citebolt=is_citebolt)
 
     if not abs_text:
-        synth = synthesize_academic_abstract(proj_name, domain_str, fact_sheet, is_citebolt=is_citebolt)
-        return f"## Abstract\n\n{synth}\n\nKeywords: {proj_name}, {domain_str}, software architecture, engineering implementation, analysis, system evaluation"
+        synth = synthesize_academic_abstract(
+            proj_name, domain_str, fact_sheet, is_citebolt=is_citebolt, front_matter=front_matter
+        )
+        return f"## Abstract\n\n{synth}\n\nKeywords: {proj_name}, {domain_str}, software architecture, engineering implementation, analysis"
 
     # 1. Unicode normalization
     text = normalize_unicode_punctuation(abs_text)
@@ -3015,7 +3442,7 @@ def filter_grounded_college_abstract(
     text = re.sub(r"^#+\s*Abstract\s*", "", text, flags=re.IGNORECASE).strip()
 
     # Split into sentences
-    sentences = re.split(r"(?<=[.!?])\s+", text)
+    sentences = split_sentences(text)
     kept_sentences: list[str] = []
     has_test_sentence = False
 
@@ -3026,14 +3453,43 @@ def filter_grounded_college_abstract(
         s_low = sent.lower()
 
         # Check if this sentence discusses tests / verification / unit tests
-        is_test_sent = any(k in s_low for k in ["test", "tests", "testing", "pytest", "verification", "verified by", "mocked llm"])
+        is_test_sent = any(k in s_low for k in ["test", "tests", "testing", "pytest", "unittest", "verification", "verified by", "mocked llm"])
 
         if is_test_sent:
-            # In the abstract, the test sentence may only say:
-            # "automated pytest unit tests with mocked LLM and search responses" with no count and no claims.
-            kept_sentences.append("System verification is conducted through automated pytest unit tests with mocked LLM and search responses.")
-            has_test_sentence = True
-            continue
+            if is_citebolt:
+                # In the CiteBolt abstract, standardize test sentence with no count and no ungrounded claims.
+                kept_sentences.append("System verification is conducted through automated pytest unit tests with mocked LLM and search responses.")
+                has_test_sentence = True
+                continue
+            elif tests_blank:
+                # Generic mode with Testing blank: make NO test claims
+                continue
+            else:
+                # Generic mode with Testing supplied: only keep if it doesn't invent ungrounded tools/mocked LLM/search
+                if ("pytest" in s_low and "pytest" not in pos_low) or ("mocked llm" in s_low and "mocked llm" not in pos_low) or ("search" in s_low and "search" not in pos_low):
+                    continue
+
+        # In generic (non-CiteBolt) mode: never mention agents, "mocked LLM", search, accuracy, or ungrounded results unless in supplied facts
+        if not is_citebolt:
+            if re.search(r"\bagents?\b", s_low) and "agent" not in pos_low:
+                continue
+            if "mocked llm" in s_low and "mocked llm" not in pos_low:
+                continue
+            if re.search(r"\bsearch\b", s_low) and "search" not in pos_low:
+                continue
+            if re.search(r"\b(?:balanced\s+)?accuracy\b|\bprecision\b|\brecall\b|\bf1(?:[\s-]*score)?\b", s_low) and not any(
+                k in pos_low for k in ["accuracy", "precision", "recall", "f1"]
+            ):
+                continue
+            if re.search(
+                r"\b(?:empirical\s+evaluation|evaluation\s+(?:on|results?)|results?\s+(?:show|demonstrate|indicate)|validates?\s+its\s+utility|outperforms?)\b",
+                s_low,
+            ) and not any(k in pos_low for k in ["result", "accuracy", "precision", "recall", "f1", "evaluation"]):
+                continue
+            if re.search(r"\b(?:heat[\s-]*maps?|bar[\s-]*charts?|confusion[\s-]*matri(?:x|ces))\b", s_low) and not any(
+                k in pos_low for k in ["heatmap", "heat-map", "bar chart", "confusion matrix"]
+            ):
+                continue
 
         # Drop sentences with banned claims
         is_banned = False
@@ -3054,16 +3510,18 @@ def filter_grounded_college_abstract(
 
         kept_sentences.append(sent)
 
-    if not has_test_sentence:
+    if is_citebolt and not has_test_sentence:
         kept_sentences.append("System verification is conducted through automated pytest unit tests with mocked LLM and search responses.")
 
     body_prose = " ".join(kept_sentences).strip()
     if len(body_prose.split()) < 30:
-        synth = synthesize_academic_abstract(proj_name, domain_str, fact_sheet)
+        synth = synthesize_academic_abstract(
+            proj_name, domain_str, fact_sheet, is_citebolt=is_citebolt, front_matter=front_matter
+        )
         body_prose = synth
 
     if not keywords_line:
-        keywords_line = f"Keywords: {proj_name}, {domain_str}, software architecture, engineering implementation, analysis, system evaluation"
+        keywords_line = f"Keywords: {proj_name}, {domain_str}, software architecture, engineering implementation, analysis"
 
     return f"## Abstract\n\n{body_prose}\n\n{keywords_line}"
 
@@ -3453,16 +3911,31 @@ def run_section_pipeline(
                 "status": "running",
                 "message": "Generating Abstract...",
             })
+            is_cb_abs = is_citebolt_project(topic, front_matter, project_fact_sheet)
+            abs_tests_blank = is_testing_blank(front_matter, project_fact_sheet, is_citebolt=is_cb_abs)
+            if is_cb_abs:
+                abs_specific_rules = (
+                    "  * The system has three agents; never write 'single-agent'.\n"
+                    "  * Never write '[Add your result here]' or any placeholder in the abstract. State outcomes qualitatively as successful engineering implementation."
+                )
+            else:
+                abs_specific_rules = (
+                    "  * Mention ONLY technologies, workflows, and features present in the Project Facts.\n"
+                    "  * Do NOT mention agents, 'mocked LLM', web search, accuracy, evaluation metrics, or empirical results unless explicitly stated in the Project Facts.\n"
+                    "  * Never write '[Add your result here]' or any placeholder in the abstract."
+                )
+                if abs_tests_blank:
+                    abs_specific_rules += "\n  * Testing is NOT specified; do NOT mention tests, unit tests, or pytest."
+
             abs_prompt = f"""Write an academic Abstract for the project entitled "{proj_name}".
 Strict Requirements:
 - Target word count: approximately 250 words.
 - Format: A single cohesive, professional plain-text narrative paragraph (NO bullet points, NO citations like [n], NO tables).
-- Summarize the motivation, problem statement, proposed system architecture, implementation highlights, and results.
+- Summarize the motivation, problem statement, proposed system design, and implementation scope based strictly on Project Facts.
 - CRITICAL RULES:
   * Do NOT mention project duration, timelines, or weeks.
   * Do NOT make 'meets all requirements' or 'meets all criteria' claims.
-  * The system has three agents; never write 'single-agent'.
-  * Never write '[Add your result here]' or any placeholder in the abstract. State outcomes qualitatively as successful engineering implementation.
+{abs_specific_rules}
 - End strictly with a final line: "Keywords: keyword1, keyword2, keyword3, keyword4, keyword5"
 
 Project Facts (Ground Truth):
@@ -3507,16 +3980,19 @@ Keywords: [5-7 comma-separated domain keywords]"""
 
             if not abs_body:
                 logger.warning("Synthesizing robust fallback abstract for %s", proj_name)
-                synth = synthesize_academic_abstract(proj_name, domain_name, project_fact_sheet)
+                synth = synthesize_academic_abstract(
+                    proj_name, domain_name, project_fact_sheet, is_citebolt=is_cb_abs, front_matter=front_matter
+                )
                 abs_body = f"## Abstract\n\n{synth}\n\nKeywords: {proj_name}, {domain_name}, system architecture, engineering analysis, implementation"
 
             # Clean, sanitize, and filter abstract with grounding & banned-claim rules
-            fm_text = sanitize_section_markdown(abs_body, domain_name, proj_name)
+            fm_text = sanitize_section_markdown(abs_body, domain_name, proj_name, is_citebolt=is_cb_abs)
             fm_text = filter_grounded_college_abstract(
                 fm_text,
                 proj_name=proj_name,
                 domain_name=domain_name,
                 fact_sheet=project_fact_sheet,
+                front_matter=front_matter,
             )
 
             rendered_front_matter.append((idx, fm_text))
@@ -3548,6 +4024,12 @@ Keywords: [5-7 comma-separated domain keywords]"""
             for s_idx, sec in ch_sections:
                 sec_title = clean_title(str(sec.get("title", "")))
                 sec_lvl = int(sec.get("level", 1))
+                if sec_lvl == 1:
+                    sec_md = f"# {sec_title}"
+                    rendered_subsections.append((s_idx, sec_md))
+                    persist_section_to_db(s_idx, sec_md)
+                    record_section_progress(sec_title)
+                    continue
                 heading_prefix = "#" * min(3, sec_lvl + 1)
                 clean_sec_title = re.sub(r"^\d+(?:\.\d+)*\s*", "", sec_title).strip()
                 sec_md = f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
@@ -3567,6 +4049,24 @@ Keywords: [5-7 comma-separated domain keywords]"""
                     "section_title": sec_title,
                     "reason": "empty_llm_output (no related work provided)",
                 })
+            return ch_idx, rendered_subsections, []
+
+        # Chapter 8 in generic mode with blank Testing -> 100% placeholders (make NO test claims)
+        is_cb_ch = is_citebolt_project(topic, front_matter, project_fact_sheet)
+        if actual_ch_num == 8 and is_testing_blank(front_matter, project_fact_sheet, is_citebolt=is_cb_ch):
+            rendered_subsections = []
+            for s_idx, sec in ch_sections:
+                sec_title = clean_title(str(sec.get("title", "")))
+                sec_lvl = int(sec.get("level", 1))
+                if sec_lvl == 1:
+                    sec_md = f"# {sec_title}"
+                else:
+                    heading_prefix = "#" * min(3, sec_lvl + 1)
+                    clean_sec_title = re.sub(r"^\d+(?:\.\d+)*\s*", "", sec_title).strip()
+                    sec_md = f"{heading_prefix} {sec_title}\n\n[Add your {clean_sec_title} here.]"
+                rendered_subsections.append((s_idx, sec_md))
+                persist_section_to_db(s_idx, sec_md)
+                record_section_progress(sec_title)
             return ch_idx, rendered_subsections, []
 
         # Move Chapter Summary to the end of its chapter
@@ -3761,7 +4261,7 @@ Return ONLY bullet points starting with '- '."""
 
             # Deterministic Roadmap for Section 1.5 (Task 2 Item 3)
             if re.search(r"^1\.5\b", sec_title):
-                sec_md = build_deterministic_roadmap_section(sec_title, heading_prefix, topic=topic, front_matter=front_matter)
+                sec_md = build_deterministic_roadmap_section(sec_title, heading_prefix, topic=topic, front_matter=front_matter, fact_sheet=ch_facts)
                 rendered_subsections.append((s_idx, sec_md.strip()))
                 persist_section_to_db(s_idx, sec_md.strip())
                 record_section_progress(sec_title)
@@ -3910,13 +4410,19 @@ The CiteBolt system is deployed locally on a single machine utilizing a FastAPI 
                 if re.search(r"^1\.1\b", sec_title):
                     rules.append("- SECTION 1.1 DOMAIN OVERVIEW: Focus strictly on the general domain background, real-world context, and landscape. Do NOT describe the specific software architecture, backend, or agents of the proposed project.")
                 elif re.search(r"^1\.2\b", sec_title):
-                    rules.append("- SECTION 1.2 PROJECT INTRODUCTION: A short narrative intro to the project: what it does, the three agents (Research, Analysis, Writer), and the stack by name only (FastAPI, React, SQLite, LangGraph). Intro sections are PROSE ONLY. Do NOT include endpoint paths, database column names, run commands, or code identifiers like report_markdown.")
+                    if is_cb_project:
+                        rules.append("- SECTION 1.2 PROJECT INTRODUCTION: A short narrative intro to the project: what it does, the three agents (Research, Analysis, Writer), and the stack by name only (FastAPI, React, SQLite, LangGraph). Intro sections are PROSE ONLY. Do NOT include endpoint paths, database column names, run commands, or code identifiers like report_markdown.")
+                    else:
+                        rules.append("- SECTION 1.2 PROJECT INTRODUCTION: A short narrative intro to the project based strictly on the Project Facts. Intro sections are PROSE ONLY. Do NOT include endpoint paths, database column names, run commands, or unverified tool/test names.")
                 elif re.search(r"^1\.3\b", sec_title):
                     rules.append("- SECTION 1.3 PROBLEM STATEMENT: Formulate the specific core technical problems and limitations being solved. Do NOT repeat project features or general introduction.")
                 elif re.search(r"^1\.4\b", sec_title):
                     rules.append("- SECTION 1.4 OBJECTIVES: State the concise, concrete technical objectives and deliverables of the proposed system. Do NOT write general prose.")
                 elif re.search(r"^1\.5\b", sec_title):
                     rules.append("- SECTION 1.5 REPORT ROADMAP: Outline the organizational roadmap of the report (what Chapters 2 through 11 cover). Do NOT repeat the project description or stack.")
+
+            if actual_ch_num == 4 and (re.search(r"^4\.5\b", sec_title) or "uml" in norm_sec):
+                rules.append("- UML DIAGRAMS (CRITICAL): Never output writer instructions like 'Use a simple class diagram...'. Either emit a clean '[Insert diagram here: Fig. 4.N - Description]' marker or '[Add your UML Diagrams here.]'.")
 
             is_lit_survey = any(k in ch_title.lower() for k in ["literature", "survey", "related work"]) or any(k in norm_sec for k in ["literature", "survey", "related work", "gaps", "prior work"])
             has_related_work_facts = bool((front_matter or {}).get("relatedWork", "").strip())
@@ -3972,11 +4478,24 @@ The CiteBolt system is deployed locally on a single machine utilizing a FastAPI 
                         rules.append(f"- EFFORT ESTIMATION (CRITICAL): The project duration is '{duration}'. Discuss effort allocation generally without inventing unverified person-month splits.")
 
             if actual_ch_num == 8:
-                rules.extend([
-                    "- TESTING & VERIFICATION (CRITICAL):",
-                    "  * Describe testing strictly as stated in the Project Facts (e.g. unit tests with mocked LLM and mocked search).",
-                    "  * Do NOT claim testing of JWT, run limits, OTP, or export unless explicitly stated in the facts.",
-                ])
+                if is_cb_project:
+                    rules.extend([
+                        "- TESTING & VERIFICATION (CRITICAL):",
+                        "  * Describe testing strictly as stated in the Project Facts (e.g. unit tests with mocked LLM and mocked search).",
+                        "  * Do NOT claim testing of JWT, run limits, OTP, or export unless explicitly stated in the facts.",
+                    ])
+                elif is_testing_blank(front_matter, ch_facts, is_citebolt=False):
+                    rules.append("- TESTING NOT SPECIFIED (CRITICAL): Testing is blank. Write ONLY '[Add your <section> here.]' and do NOT mention pytest, unit tests, or testing tools.")
+                else:
+                    rules.extend([
+                        "- TESTING & VERIFICATION (CRITICAL):",
+                        "  * Describe testing strictly as stated in the Project Facts without inventing test tools, mocked LLMs, or unverified test cases.",
+                    ])
+            elif not is_cb_project and is_testing_blank(front_matter, ch_facts, is_citebolt=False):
+                rules.append("- TESTING NOT SPECIFIED (CRITICAL): Testing was NOT supplied. Make NO test claims (no pytest, unit tests, or test tools) anywhere in this section.")
+
+            if not is_cb_project:
+                rules.append("- NO UNVERIFIED MODULES/METRICS/CHARTS (CRITICAL): NEVER invent module/file names (e.g. data_loader.py), chart types (heat-map, bar chart, confusion matrix), performance claims ('within milliseconds', 'scales linearly'), metrics (accuracy/precision/recall/F1), or security tests (path traversal, static analysis) unless explicitly in Project Facts. Write '[Add your <thing> here.]' when details are absent.")
 
             if actual_ch_num in (8, 9):
                 rules.extend([
@@ -4172,7 +4691,7 @@ Continue:"""
                 })
 
             # Post-process: sanitize markdown, remove fences, remove ASCII boxes, fill tokens
-            sec_md = sanitize_section_markdown(sec_md, domain_name, proj_name, sources=chapter_sources, duration=duration)
+            sec_md = sanitize_section_markdown(sec_md, domain_name, proj_name, sources=chapter_sources, duration=duration, is_citebolt=is_cb_project)
             sec_md = normalize_college_captions_and_placeholders(sec_md)
             sec_md = filter_grounded_college_section(
                 sec_title=sec_title,
@@ -4307,7 +4826,8 @@ Continue:"""
     raw_markdown = "\n\n".join(item[1] for item in all_rendered_items)
 
     # Sanitize markdown, remove ASCII frames, and fill template tokens
-    raw_markdown = sanitize_section_markdown(raw_markdown, domain_name, proj_name, sources=all_sources, duration=duration)
+    is_cb_full = is_citebolt_project(topic, front_matter, project_fact_sheet)
+    raw_markdown = sanitize_section_markdown(raw_markdown, domain_name, proj_name, sources=all_sources, duration=duration, is_citebolt=is_cb_full)
     raw_markdown = normalize_college_captions_and_placeholders(raw_markdown)
     raw_markdown = ensure_unique_figure_and_table_captions(raw_markdown, is_short=(length_preset == "short"))
     raw_markdown = normalize_college_captions_and_placeholders(raw_markdown)
@@ -4522,12 +5042,13 @@ def finalise_run_from_sections(run_id: str, session: Any = None) -> dict[str, An
                 continue
 
             if "abstract" in norm_t:
-                synth = synthesize_academic_abstract(proj_name, domain_name, r.context or "", is_citebolt=is_cb)
+                synth = synthesize_academic_abstract(proj_name, domain_name, r.context or "", is_citebolt=is_cb, front_matter=fm)
                 sec["content"] = filter_grounded_college_abstract(
                     f"## Abstract\n\n{synth}",
                     proj_name=proj_name,
                     domain_name=domain_name,
                     fact_sheet=r.context or "",
+                    front_matter=fm,
                 )
                 sec["completed"] = True
                 continue
@@ -4537,7 +5058,7 @@ def finalise_run_from_sections(run_id: str, session: Any = None) -> dict[str, An
                 sec["completed"] = True
                 continue
             if re.search(r"^1\.5\b", title):
-                sec["content"] = build_deterministic_roadmap_section(title, heading_prefix, topic=topic, front_matter=fm)
+                sec["content"] = build_deterministic_roadmap_section(title, heading_prefix, topic=topic, front_matter=fm, fact_sheet=r.context or "")
                 sec["completed"] = True
                 continue
             if re.search(r"^4\.6\b", title) or "data design" in norm_t:

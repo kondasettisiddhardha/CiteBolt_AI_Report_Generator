@@ -2937,6 +2937,300 @@ Numbered deployment steps:
         self.assertIn("POST /api/auth/verify-otp", preset_endpoints)
         self.assertNotIn("POST /api/auth/send-otp", preset_endpoints)
 
+    def _crime_pattern_blank_tests_fixture(self) -> tuple[str, dict]:
+        topic = "Crime Pattern Analysis and Predictive Policing using Machine Learning"
+        fm = {
+            "projectTitle": "Crime Pattern Analysis and Predictive Policing using Machine Learning",
+            "teamMembers": [{"name": "sid", "prn": "1368"}],
+            "guide": "Prof. Test Guide",
+            "department": "Computer Science and Engineering (AI & ML)",
+            "university": "Sandip University",
+            "technologies": "Python, pandas, scikit-learn, Matplotlib",
+            "tests": "",
+            "features": "",
+            "databaseTables": "",
+            "mainEndpoints": "",
+            "relatedWork": "",
+            "installCommands": "python -m venv .venv, .venv\\Scripts\\activate, pip install -r requirements.txt",
+            "useCiteboltPreset": False,
+        }
+        return topic, fm
+
+    def test_generic_blank_testing_makes_no_test_claims_anywhere(self):
+        """Item 1: With Testing blank in generic mode, fact sheet has no pytest and NO test claims appear in 1.x-10.1 or abstract."""
+        from app.agents.section_engine import (
+            filter_grounded_college_abstract,
+            synthesize_academic_abstract,
+        )
+
+        topic, fm = self._crime_pattern_blank_tests_fixture()
+        fs = build_compact_project_fact_sheet(topic, "Crime hotspot analysis using pandas, scikit-learn, and Matplotlib.", fm)
+        self.assertNotIn("pytest", fs.lower())
+        self.assertIn("Tests: [Not specified", fs)
+
+        # Sections 1.x, 3.x, 4.x, 5.x, 6.x, 8.x, 9.x, 10.1 with test claims must strip them
+        sections_with_pytest = [
+            ("1.1 Overview of the Domain", "The project uses pandas and scikit-learn. The codebase is validated by automated pytest unit tests."),
+            ("1.2 Introduction to Crime Pattern Analysis", "Historical CSV records are processed with pandas. Automated pytest unit tests validate each stage."),
+            ("3.2 System Features", "The application processes CSV records using pandas. Automated pytest unit tests verify data loading."),
+            ("4.9 Summary", "This chapter detailed the system design. The design emphasizes local execution and automated pytest testing."),
+            ("5.3 Backend Technologies", "The backend is implemented in Python with pandas and scikit-learn. Automated unit tests are written with pytest."),
+            ("6.2 Project Development Methodology", "Data is processed with pandas. Performance was validated by automated pytest unit tests."),
+            ("8.1 Introduction", "This chapter details the automated pytest unit-test suite."),
+            ("8.2 Testing Objectives", "Automated pytest unit tests validate CSV ingestion and Random Forest models."),
+            ("8.5 Test Cases", "The suite consists of 14 automated pytest unit tests."),
+            ("9.5 Result Evaluation", "Automated pytest unit tests verify model evaluation."),
+            ("10.1 Introduction", "The solution processes CSV crime records in Python. Automated pytest unit tests verify the workflow."),
+        ]
+        for sec_title, raw_body in sections_with_pytest:
+            filtered = filter_grounded_college_section(sec_title, raw_body, fs, topic=topic, front_matter=fm)
+            self.assertNotIn("pytest", filtered.lower(), f"pytest leaked into {sec_title}: {filtered}")
+            self.assertNotIn("unit test", filtered.lower(), f"unit test leaked into {sec_title}: {filtered}")
+            if sec_title.startswith("8."):
+                self.assertIn("[Add your ", filtered)
+
+        # Abstract must also make NO test claims when Testing is blank
+        synth = synthesize_academic_abstract(topic, "Predictive Policing", fs, is_citebolt=False, front_matter=fm)
+        self.assertNotIn("pytest", synth.lower())
+        self.assertNotIn("unit test", synth.lower())
+        filtered_abs = filter_grounded_college_abstract(
+            "## Abstract\n\nThis system analyzes crime patterns using pandas and scikit-learn. Verification relies on automated pytest unit tests.",
+            proj_name=topic,
+            domain_name="Predictive Policing",
+            fact_sheet=fs,
+            front_matter=fm,
+        )
+        self.assertNotIn("pytest", filtered_abs.lower())
+        self.assertNotIn("unit test", filtered_abs.lower())
+
+        # If user supplies a specific test tool (e.g. unittest), only that supplied tool is allowed
+        fm_unittest = dict(fm, tests="automated unittest suite")
+        fs_unittest = build_compact_project_fact_sheet(topic, "", fm_unittest)
+        self.assertIn("unittest", fs_unittest.lower())
+        self.assertNotIn("pytest", fs_unittest.lower())
+
+    def test_generic_abstract_no_ungrounded_agents_mocked_search_accuracy_results(self):
+        """Item 2: Generic abstract never mentions agents, mocked LLM, search, accuracy, or ungrounded results unless in facts."""
+        from app.agents.section_engine import filter_grounded_college_abstract, synthesize_academic_abstract
+
+        topic, fm = self._crime_pattern_blank_tests_fixture()
+        fs = build_compact_project_fact_sheet(topic, "CSV crime analysis with pandas, scikit-learn, Matplotlib.", fm)
+
+        hallucinated_abs = (
+            "## Abstract\n\n"
+            "This project addresses crime hotspot prediction using pandas and scikit-learn. "
+            "A modular architecture comprising three cooperating agents forms the core of the system. "
+            "Empirical evaluation achieves a balanced accuracy of 92% and validates its utility across zones. "
+            "System verification uses mocked LLM and web search responses with pytest.\n\n"
+            "Keywords: Crime Pattern Analysis, Predictive Policing"
+        )
+        filtered = filter_grounded_college_abstract(
+            hallucinated_abs, proj_name=topic, domain_name="Predictive Policing", fact_sheet=fs, front_matter=fm
+        )
+        for forbidden in ["agent", "mocked llm", "search", "accuracy", "empirical evaluation", "pytest"]:
+            self.assertNotIn(forbidden, filtered.lower(), f"Forbidden '{forbidden}' found in abstract: {filtered}")
+
+        synth = synthesize_academic_abstract(topic, "Predictive Policing", fs, is_citebolt=False, front_matter=fm)
+        for forbidden in ["agent", "mocked llm", "search", "accuracy", "result", "pytest"]:
+            self.assertNotIn(forbidden, synth.lower(), f"Forbidden '{forbidden}' found in synthesized abstract: {synth}")
+
+    def test_generic_banned_claims_modules_charts_perf_metrics_security_and_placeholders(self):
+        """Item 3: Drop ungrounded module filenames, chart types, performance claims, metrics, and security tests; fall back to placeholder."""
+        topic, fm = self._crime_pattern_blank_tests_fixture()
+        fs = build_compact_project_fact_sheet(topic, "CSV analysis with pandas and scikit-learn.", fm)
+
+        cases = [
+            ("4.4 Low-Level Design (LLD)", "The system uses data_loader.py, data_cleaner.py, and visualizer.py modules."),
+            ("9.2 System Outputs", "A Matplotlib heat-map chart and bar chart display predicted crime hotspots."),
+            ("9.3 Performance Analysis", "Model inference completes within milliseconds on a typical laptop and scales linearly with records."),
+            ("9.5 Result Evaluation", "Performance metrics such as accuracy, precision, recall, and F1-score are shown in confusion-matrix charts."),
+            ("8.9 Security Testing", "Tests include static code analysis for unsafe imports and runtime checks for path traversal."),
+        ]
+        for sec_title, body in cases:
+            filtered = filter_grounded_college_section(sec_title, body, fs, topic=topic, front_matter=fm)
+            self.assertIn("[Add your ", filtered, f"Expected placeholder fallback for {sec_title}, got: {filtered}")
+        self.assertNotIn("data_loader.py", filter_grounded_college_section(cases[0][0], cases[0][1], fs, topic=topic, front_matter=fm))
+        self.assertNotIn("heat-map", filter_grounded_college_section(cases[1][0], cases[1][1], fs, topic=topic, front_matter=fm).lower())
+        self.assertNotIn("within milliseconds", filter_grounded_college_section(cases[2][0], cases[2][1], fs, topic=topic, front_matter=fm).lower())
+        self.assertNotIn("accuracy", filter_grounded_college_section(cases[3][0], cases[3][1], fs, topic=topic, front_matter=fm).lower())
+        self.assertNotIn("path traversal", filter_grounded_college_section(cases[4][0], cases[4][1], fs, topic=topic, front_matter=fm).lower())
+
+        # Keep pip / requirements.txt if user supplied it in installCommands
+        sec_57 = filter_grounded_college_section(
+            "5.7 System Requirements",
+            "Dependencies are installed from `requirements.txt` in a local Python environment.",
+            fs,
+            topic=topic,
+            front_matter=fm,
+        )
+        self.assertIn("requirements.txt", sec_57)
+
+    def test_generic_4_5_no_writer_instruction_text(self):
+        """Item 4: Remove instruction text in 4.5 ('Use a simple class diagram...'); must be placeholder or diagram marker."""
+        topic, fm = self._crime_pattern_blank_tests_fixture()
+        fs = build_compact_project_fact_sheet(topic, "CSV analysis with pandas.", fm)
+        raw_45 = "Use a simple class diagram to show attributes (e.g., `df`, `model`) and methods (`load()`, `clean()`, `train()`, `predict()`, `plot()`)."
+        filtered = filter_grounded_college_section("4.5 UML Diagrams", raw_45, fs, topic=topic, front_matter=fm)
+        self.assertNotIn("Use a simple class diagram", filtered)
+        self.assertNotIn("load()", filtered)
+        self.assertIn("[Add your UML Diagrams here.]", filtered)
+
+    def test_department_preserves_trailing_parenthesis_across_front_matter(self):
+        """Item 5: Department 'Computer Science and Engineering (AI & ML)' preserves/restores ')' on Title Page, Certificate, Acknowledgements."""
+        from app.agents.section_engine import normalize_department_and_university
+
+        for dept_input in [
+            "Computer Science and Engineering (AI & ML)",
+            "Computer Science and Engineering (AI & ML",
+        ]:
+            dept_clean, univ_clean, _ = normalize_department_and_university(dept_input, "Sandip University")
+            self.assertEqual(dept_clean, "Computer Science and Engineering (AI & ML)")
+            self.assertEqual(univ_clean, "Sandip University")
+
+            fm = {
+                "projectTitle": "Crime Pattern Analysis",
+                "teamMembers": [{"name": "sid", "prn": "1368"}],
+                "guide": "Prof. Test Guide",
+                "department": dept_input,
+                "university": "Sandip University",
+            }
+            for sec_name in ("Title page", "Certificate", "Acknowledgements"):
+                sec_out = format_front_matter_section(sec_name, "Crime Pattern Analysis", fm)
+                self.assertIn("Computer Science and Engineering (AI & ML)", sec_out, f"Missing ')' in {sec_name}")
+                self.assertNotRegex(sec_out, r"\(AI & ML(?!\))")
+
+    def test_generic_1_5_scope_and_chapter7_roadmap_conditional_api_ui(self):
+        """Item 6: 1.5 scope and Chapter 7 roadmap mention API endpoints / UI only if facts include them."""
+        from app.agents.section_engine import build_deterministic_roadmap_section
+
+        topic, fm = self._crime_pattern_blank_tests_fixture()
+        fs = build_compact_project_fact_sheet(topic, "CSV analysis with pandas and scikit-learn.", fm)
+        sec_15_plain = build_deterministic_roadmap_section("1.5 Scope of the System", "###", topic=topic, front_matter=fm, fact_sheet=fs)
+        self.assertNotIn("API endpoints", sec_15_plain)
+        self.assertNotIn("user interface", sec_15_plain.lower())
+
+        # When API endpoints & React frontend UI ARE supplied, both appear
+        fm_web = dict(fm, mainEndpoints="GET /api/hotspots", technologies="Python, FastAPI, React")
+        fs_web = build_compact_project_fact_sheet(topic, "", fm_web)
+        sec_15_web = build_deterministic_roadmap_section("1.5 Scope of the System", "###", topic=topic, front_matter=fm_web, fact_sheet=fs_web)
+        self.assertIn("API endpoints", sec_15_web)
+        self.assertIn("user interface", sec_15_web.lower())
+
+    def test_toc_chapter_2_bold_top_level_entry(self):
+        """Item 7: Chapter 2 Literature Survey renders as top-level H1 / bold TOC entry, never a sub-entry."""
+        topic, fm = self._crime_pattern_blank_tests_fixture()
+
+        def mock_gen(prompt, *args, **kwargs):
+            return "Crime pattern analysis examines spatiotemporal crime records using Python and pandas.", {
+                "input_tokens": 10, "output_tokens": 10, "total_tokens": 20, "finish_reason": "stop"
+            }
+
+        def mock_collect(q, *args, **kwargs):
+            return []
+
+        outline = [
+            {"level": 1, "title": "Title page", "is_auto": True},
+            {"level": 1, "title": "Table of Contents", "is_auto": True},
+            {"level": 1, "title": "Chapter 1 Introduction"},
+            {"level": 2, "title": "1.1 Overview of the Domain", "target_words": 100},
+            {"level": 1, "title": "Chapter 2 Literature Survey"},
+            {"level": 2, "title": "2.1 Detailed Review of Literature", "target_words": 100},
+            {"level": 1, "title": "Chapter 3 Software Requirement Specification (SRS)"},
+            {"level": 2, "title": "3.1 Introduction", "target_words": 100},
+        ]
+        state = {
+            "topic": topic,
+            "context": "Crime analysis using pandas.",
+            "report_type": "college",
+            "outline": outline,
+            "front_matter": fm,
+        }
+        with patch.object(section_engine, "_collect_sources", side_effect=mock_collect), patch.object(
+            section_engine, "generate_text", side_effect=mock_gen
+        ):
+            res = section_engine.run_section_pipeline(state, lambda ev: None, lambda: False)
+
+        report = res["report"]
+        self.assertIn("\n# Chapter 2 Literature Survey\n", report)
+        self.assertNotIn("\n## Chapter 2 Literature Survey", report)
+
+        # Also verify PDF generation places Chapter 2 in the TOC and uses bold level-0 styling
+        pdf_bytes = markdown_to_pdf(report, topic=topic, title=topic, report_type="college")
+        self.assertTrue(len(pdf_bytes) > 2000)
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        toc_page_text = ""
+        for p in reader.pages:
+            txt = p.extract_text() or ""
+            if "Table of Contents" in txt:
+                toc_page_text = txt
+                break
+        self.assertIn("Chapter 2 Literature Survey", toc_page_text)
+
+        # Even if a markdown heading came in as H2 ('## Chapter 2 Literature Survey'), export notifies TOCEntry level 0
+        from reportlab.platypus.tableofcontents import TableOfContents
+        notified: list[tuple[int, str]] = []
+        orig_notify = TableOfContents.notify
+
+        def _spy_notify(self_toc, kind, stuff):
+            if kind == "TOCEntry":
+                notified.append((stuff[0], stuff[1]))
+            return orig_notify(self_toc, kind, stuff)
+
+        with patch.object(TableOfContents, "notify", _spy_notify):
+            markdown_to_pdf(
+                "# Title\n\n## Table of Contents\n\n# Chapter 1 Introduction\n\n## Chapter 2 Literature Survey\n\n### 2.1 Survey\n",
+                topic=topic,
+                title=topic,
+                report_type="college",
+            )
+        ch2_levels = [lvl for lvl, txt in notified if "Chapter 2 Literature Survey" in txt]
+        self.assertTrue(ch2_levels and all(lvl == 0 for lvl in ch2_levels), f"Expected level 0 for Chapter 2, got {notified}")
+
+    def test_chapter_9_figure_references_match_real_figures_and_no_dangling_fig(self):
+        """Item 8: 9.x figure references match real renumbered figures and never leave dangling 'Fig.'."""
+        raw_md = (
+            "# Chapter 1 Introduction\n\n"
+            "## 1.1 Overview\n\nDomain overview.\n\n"
+            "# Chapter 9 Result and Discussion\n\n"
+            "## 9.1 Introduction\n\nOverview text.\n\n"
+            "[Insert diagram here: Fig. 9.4 - Result Overview Flowchart]\n\n"
+            "Fig. 9.4: Result Overview Flowchart\n\n"
+            "## 9.2 System Outputs\n\n"
+            "The output distribution is summarized in Fig. 9.1 and compared against non-existent Fig. 9.9.\n\n"
+            "[Insert diagram here: Fig. 9.1 - Hotspot Output Diagram]\n\n"
+            "Fig. 9.1: Hotspot Output Diagram\n\n"
+            "## 9.8 Discussion\n\n"
+            "Location and time are key features, as visualized in Fig.\n"
+        )
+        processed = ensure_unique_figure_and_table_captions(raw_md)
+        # 9.1's diagram became Fig. 9.1; 9.2's Fig. 9.1 became Fig. 9.2 and prose updated to Fig. 9.2
+        self.assertIn("Fig. 9.1: Result Overview Flowchart", processed)
+        self.assertIn("Fig. 9.2: Hotspot Output Diagram", processed)
+        self.assertIn("summarized in Fig. 9.2", processed)
+        self.assertNotIn("Fig. 9.9", processed)
+        self.assertNotRegex(processed, r"\bFig\.(?!\s*\d)")
+
+        # Verify filter_grounded_college_section doesn't split 'Fig. 9.1.' into dangling 'Fig.' + dropped '9.1.'
+        topic, fm = self._crime_pattern_blank_tests_fixture()
+        fs = build_compact_project_fact_sheet(topic, "Crime analysis with pandas.", fm)
+        filtered_98 = filter_grounded_college_section(
+            "9.8 Discussion",
+            "Location and time are predictors in the model, as visualized in Fig. 9.1. Further evaluation needs more data.",
+            fs,
+            topic=topic,
+            front_matter=fm,
+        )
+        self.assertIn("Fig. 9.1", filtered_98)
+        self.assertNotRegex(filtered_98, r"\bFig\.(?!\s*\d)")
+
+    def test_10_3_one_install_command_per_line(self):
+        """Item 9: 10.3 formats comma/semicolon-separated installCommands one command per line."""
+        from app.agents.section_engine import build_deterministic_installation_section
+
+        topic, fm = self._crime_pattern_blank_tests_fixture()
+        sec_103 = build_deterministic_installation_section("10.3 Installation Process", "###", topic=topic, front_matter=fm)
+        self.assertIn("```bash\npython -m venv .venv\n.venv\\Scripts\\activate\npip install -r requirements.txt\n```", sec_103)
+
 
 if __name__ == "__main__":
     unittest.main()
