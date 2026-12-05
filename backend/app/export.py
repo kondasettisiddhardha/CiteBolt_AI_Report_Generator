@@ -32,6 +32,7 @@ from app.text import (
     normalize_text,
     smart_title,
     source_description,
+    strip_bracketed_meta_notes,
     strip_leading_title,
     strip_sources_section,
     validate_citations,
@@ -148,10 +149,11 @@ def _structured_sources(sources: list[dict[str, Any]] | None) -> list[dict[str, 
 
 
 def _strip_non_template_placeholders(markdown: str) -> str:
-    """Ensure non-college exports never emit college placeholders or empty figure captions."""
+    """Ensure non-college exports never emit college placeholders, meta-notes, or empty figure captions."""
     from app.agents.section_engine import strip_placeholders_and_empty_figures
 
-    return strip_placeholders_and_empty_figures(markdown)
+    cleaned = strip_placeholders_and_empty_figures(markdown)
+    return strip_bracketed_meta_notes(cleaned, is_college=False)
 
 
 def _meta_values(
@@ -663,8 +665,24 @@ def _render_pdf_reportlab(
         fontSize=12 if is_template else 10,
         leading=18 if is_template else 14.5,
         textColor=colors.black if is_template else colors.HexColor("#1f2937"),
-        leftIndent=18 if is_template else 14,
-        firstLineIndent=-12 if is_template else -10,
+        leftIndent=20 if is_template else 18,
+        firstLineIndent=0,
+        bulletIndent=6,
+        bulletFontName=font_regular,
+        bulletFontSize=12 if is_template else 10,
+        spaceAfter=4,
+    )
+    number_style = ParagraphStyle(
+        "NumberedBullet",
+        fontName=font_regular,
+        fontSize=12 if is_template else 10,
+        leading=18 if is_template else 14.5,
+        textColor=colors.black if is_template else colors.HexColor("#1f2937"),
+        leftIndent=24 if is_template else 20,
+        firstLineIndent=0,
+        bulletIndent=4,
+        bulletFontName=font_bold,
+        bulletFontSize=12 if is_template else 10,
         spaceAfter=4,
     )
     source_title_style = ParagraphStyle(
@@ -1024,10 +1042,22 @@ def _render_pdf_reportlab(
                 story.append(t)
                 story.append(Spacer(1, 8))
         elif kind == "bullet":
-            story.append(safe_paragraph("&bull; " + _md_inline_to_reportlab(text, is_template=is_template), bullet_style))
+            story.append(
+                safe_paragraph(
+                    _md_inline_to_reportlab(text, is_template=is_template),
+                    bullet_style,
+                    bullet_text="\u2022",
+                )
+            )
         elif kind == "number":
             num_str = block.get("num", "1")
-            story.append(safe_paragraph(f"{num_str}. " + _md_inline_to_reportlab(text, is_template=is_template), bullet_style))
+            story.append(
+                safe_paragraph(
+                    _md_inline_to_reportlab(text, is_template=is_template),
+                    number_style,
+                    bullet_text=f"{num_str}.",
+                )
+            )
         else:
             if in_title_page:
                 cleaned_text = text.strip()
@@ -1849,9 +1879,9 @@ def _body_blocks(markdown: str) -> list[dict[str, Any]]:
         elif stripped.startswith("# "):
             flush()
             blocks.append({"kind": "h1", "text": stripped[2:]})
-        elif re.match(r"^[-*]\s+", stripped):
+        elif re.match(r"^(?:[-*+\u2022])\s+", stripped):
             flush()
-            b_text = re.sub(r"^[-*]\s+", "", stripped).strip()
+            b_text = re.sub(r"^(?:[-*+\u2022])\s+", "", stripped).strip()
             if b_text:
                 blocks.append({"kind": "bullet", "text": b_text})
         elif re.match(r"^\d+[.)]\s+", stripped):

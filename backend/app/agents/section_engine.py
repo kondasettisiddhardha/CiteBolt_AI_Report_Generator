@@ -30,12 +30,14 @@ from app.agents.research import (
 from app.config import GROQ_FALLBACK_MODELS, GROQ_MODEL
 from app.llm import AuthenticationError, DailyTokenLimitError, ModelNotFoundError, compute_cost, generate_text
 from app.text import (
+    apply_anaphoric_followup_cleanup,
     clean_heading_title,
     clean_title,
     filter_and_renumber_sources,
     is_college_template_report,
     normalise_citation_markers,
     smart_title,
+    strip_bracketed_meta_notes,
     strip_sources_section,
     validate_citations,
 )
@@ -2189,7 +2191,7 @@ def normalize_college_captions_and_placeholders(text: str) -> str:
     return text
 
 
-VERIFIED_TEST_COUNT = 130
+VERIFIED_TEST_COUNT = 134
 
 
 def get_verified_test_count() -> int:
@@ -3691,6 +3693,8 @@ def filter_grounded_general_section(
 
     heading_lines: list[str] = []
     body_lines: list[str] = []
+    prev_dropped = False
+    section_kept_text = ""
 
     for ln in cleaned.splitlines():
         st = ln.strip()
@@ -3705,14 +3709,17 @@ def filter_grounded_general_section(
             body_lines.append(ln)
             continue
 
-        list_m = re.match(r"^(\s*(?:[-*+]|\d+\.)\s+)(.*)$", ln)
+        list_m = re.match(r"^(\s*(?:[-*+\u2022]|\d+\.)\s+)(.*)$", ln)
         prefix = list_m.group(1) if list_m else ""
         content = list_m.group(2).strip() if list_m else st
 
-        kept_sents: list[str] = []
+        raw_sents: list[str] = []
+        keep_flags: list[bool] = []
         for sent in split_sentences(content):
             s = _strip_dangling_fig_refs(sent.strip())
             if not s or is_dangling_fragment(s):
+                raw_sents.append(sent.strip())
+                keep_flags.append(False)
                 continue
             s_low = s.lower()
 
@@ -3787,11 +3794,16 @@ def filter_grounded_general_section(
 
             if drop:
                 logger.debug("General grounding filter dropped in [%s]: %s", sec_title, s)
-                continue
-            kept_sents.append(s)
+            raw_sents.append(s)
+            keep_flags.append(not drop)
 
+        kept_sents, prev_dropped = apply_anaphoric_followup_cleanup(
+            raw_sents, keep_flags, prior_kept_text=section_kept_text, prev_dropped=prev_dropped
+        )
         if kept_sents:
-            body_lines.append(f"{prefix}{' '.join(kept_sents)}")
+            joined_s = " ".join(kept_sents)
+            section_kept_text = (section_kept_text + " " + joined_s).strip()
+            body_lines.append(f"{prefix}{joined_s}")
 
     body_text = "\n".join(body_lines).strip()
     body_text = renumber_ordered_lists(body_text)
@@ -3909,6 +3921,8 @@ def drop_repetitive_sentences(
     heading_lines: list[str] = []
     body_lines: list[str] = []
     dropped_count = 0
+    prev_dropped = False
+    section_kept_text = ""
 
     for ln in section_md.splitlines():
         st = ln.strip()
@@ -3923,11 +3937,12 @@ def drop_repetitive_sentences(
             body_lines.append(ln)
             continue
 
-        list_m = re.match(r"^(\s*(?:[-*+]|\d+\.)\s+)(.*)$", ln)
+        list_m = re.match(r"^(\s*(?:[-*+\u2022]|\d+\.)\s+)(.*)$", ln)
         prefix = list_m.group(1) if list_m else ""
         content = list_m.group(2).strip() if list_m else st
 
-        kept_sents: list[str] = []
+        raw_sents: list[str] = []
+        keep_flags: list[bool] = []
         for sent in split_sentences(content):
             s = sent.strip()
             if not s:
@@ -3941,19 +3956,26 @@ def drop_repetitive_sentences(
                     s_low,
                 )
             )
+            drop = False
             if len(sent_toks) >= 5 and not is_brief_ref:
                 max_overlap = max(
                     (len(sent_toks & pset) / len(sent_toks) for pset in prior_sets),
                     default=0.0,
                 )
                 if max_overlap > overlap_threshold:
-                    dropped_count += 1
+                    drop = True
                     logger.debug("Dropped repetitive sentence (overlap=%.2f): %s", max_overlap, s)
-                    continue
-            kept_sents.append(s)
+            raw_sents.append(s)
+            keep_flags.append(not drop)
 
+        kept_sents, prev_dropped = apply_anaphoric_followup_cleanup(
+            raw_sents, keep_flags, prior_kept_text=section_kept_text, prev_dropped=prev_dropped
+        )
+        dropped_count += len(raw_sents) - len(kept_sents)
         if kept_sents:
-            body_lines.append(f"{prefix}{' '.join(kept_sents)}")
+            joined_s = " ".join(kept_sents)
+            section_kept_text = (section_kept_text + " " + joined_s).strip()
+            body_lines.append(f"{prefix}{joined_s}")
 
     body_text = "\n".join(body_lines).strip()
     body_text = renumber_ordered_lists(body_text)
@@ -3964,6 +3986,101 @@ def drop_repetitive_sentences(
     if heading_lines:
         return f"{heading_lines[0]}\n\n{body_text}".strip(), dropped_count
     return body_text, dropped_count
+
+
+_CLOSING_BOILERPLATE_START_RE = re.compile(
+    r"^(?:overall|in\s+summary|in\s+conclusion|to\s+summarize|to\s+conclude|ultimately|"
+    r"taken\s+together|collectively|together,\s+(?:these|the|all)|in\s+closing|finally|"
+    r"(?:this|the)\s+(?:section|chapter|overview|analysis)\s+(?:summariz|outlin|highlight|review|discuss|explor|examin|present|cover)|"
+    r"these\s+(?:mechanisms|processes|components|factors|elements|principles|findings|technologies|advancements)\s+"
+    r"(?:collectively|together|ultimately|play|enable|ensure|drive|support|form|represent|highlight))\b",
+    re.IGNORECASE,
+)
+_CLOSING_BOILERPLATE_PHRASE_RE = re.compile(
+    r"\b(?:play(?:s)?\s+(?:a|an)\s+(?:vital|crucial|key|essential|important|significant)\s+role|"
+    r"remains?\s+(?:an?\s+)?(?:vital|crucial|important|active|key)|"
+    r"continues?\s+to\s+(?:evolve|grow|advance|improve|shape)|"
+    r"foundational\s+to\s+(?:modern|contemporary|future))\b",
+    re.IGNORECASE,
+)
+
+
+def _section_body_word_count(section_md: str) -> int:
+    body = " ".join(
+        ln for ln in (section_md or "").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    )
+    return len(body.split())
+
+
+def is_boilerplate_closing_only(section_md: str) -> bool:
+    """Return True when only a single generic closing boilerplate sentence remains."""
+    body_lines = [
+        ln.strip() for ln in (section_md or "").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    if not body_lines:
+        return True
+    body_text = " ".join(re.sub(r"^(?:[-*+\u2022]|\d+[.)])\s+", "", ln) for ln in body_lines).strip()
+    if is_canned_boilerplate(body_text, 0):
+        return True
+    sents = split_sentences(body_text)
+    if len(sents) <= 1 and len(body_text.split()) <= 35:
+        s0 = (sents[0] if sents else body_text).strip()
+        if _CLOSING_BOILERPLATE_START_RE.search(s0) or _CLOSING_BOILERPLATE_PHRASE_RE.search(s0):
+            return True
+    return False
+
+
+def _apply_all_general_section_filters(
+    sec_title: str,
+    raw_or_md: str,
+    all_sources: list[dict[str, Any]],
+    grounding_corpus: str,
+    prior_sections: list[tuple[str, str]],
+    *,
+    heading_prefix: str = "##",
+    allow_project_terms: bool = False,
+    from_raw_llm: bool = True,
+) -> str:
+    """Apply every non-college filter & final sanitise step so word counts are measured on true output."""
+    if not raw_or_md or not raw_or_md.strip():
+        return ""
+    if from_raw_llm:
+        body = sanitize_section_output(raw_or_md)
+        if not body:
+            return ""
+        candidate = f"{heading_prefix} {sec_title}\n\n{body}"
+    else:
+        candidate = raw_or_md
+
+    candidate = strip_bracketed_meta_notes(candidate, is_college=False)
+    candidate = strip_placeholders_and_empty_figures(candidate)
+    if not candidate:
+        return ""
+    candidate = validate_citations(candidate, all_sources)
+    if not candidate:
+        return ""
+    grounded = filter_grounded_general_section(
+        sec_title,
+        candidate,
+        grounding_corpus,
+        heading_prefix=heading_prefix,
+        allow_project_terms=allow_project_terms,
+    )
+    if not grounded:
+        return ""
+    if prior_sections:
+        grounded, _ = drop_repetitive_sentences(
+            grounded, [b for _, b in prior_sections], overlap_threshold=0.60
+        )
+    if not grounded:
+        return ""
+    # Final sanitise pass on this section before measuring word count
+    grounded = strip_bracketed_meta_notes(grounded, is_college=False)
+    grounded = strip_placeholders_and_empty_figures(grounded)
+    grounded = renumber_ordered_lists(grounded)
+    return grounded.strip() if _section_body_word_count(grounded) > 0 else ""
 
 
 def _balance_trailing_parens(val: str) -> str:
@@ -4619,6 +4736,7 @@ def _run_general_section_pipeline(
 
     rendered_sections: list[str] = []
     prior_sections: list[tuple[str, str]] = []
+    sec_min_by_title: dict[str, int] = {}
     for idx, sec in enumerate(sections):
         if is_cancelled():
             state["errors"] = [{"node": "section_engine", "error": "Run cancelled."}]
@@ -4627,19 +4745,21 @@ def _run_general_section_pipeline(
         sec_lvl = int(sec.get("level", 1))
         sec_target = int(sec.get("target_words") or 300)
         heading_prefix = "##" if sec_lvl <= 1 else "###"
+        min_words = max(22, min(30, int(sec_target * 0.20)))
+        sec_min_by_title[sec_title.lower()] = min_words
 
         if sec.get("completed") and sec.get("content"):
-            validated = validate_citations(str(sec["content"]), all_sources)
-            kept = filter_grounded_general_section(
+            kept = _apply_all_general_section_filters(
                 sec_title,
-                validated,
+                str(sec["content"]),
+                all_sources,
                 grounding_corpus,
+                prior_sections,
                 heading_prefix=heading_prefix,
                 allow_project_terms=genre_info["is_project"],
+                from_raw_llm=False,
             )
-            if kept and prior_sections:
-                kept, _ = drop_repetitive_sentences(kept, [b for _, b in prior_sections], overlap_threshold=0.60)
-            if kept:
+            if kept and _section_body_word_count(kept) >= min_words and not is_boilerplate_closing_only(kept):
                 rendered_sections.append(kept)
                 prior_sections.append((sec_title, kept))
             continue
@@ -4672,6 +4792,7 @@ Sources:
 Strict Rules:
 - Start directly with '{heading_prefix} {sec_title}'.{framing_line}{prior_rule_line}
 - Cite numbered sources [1], [2], ... only when supported by that source. Uploaded documents appear first at [1].
+- NEVER emit bracketed meta-notes or editorial annotations such as '[implicit ...]', '[citation needed]', '[source]', or '[n/a]'.
 - NEVER invent reader reactions, Substack/forum comments, critics, therapeutic/practical usage, adoption rates, statistics, or named cultural traditions not present in the sources.
 - NEVER emit placeholders such as '[Insert diagram here...]' or '[Add your ... here.]', and NEVER invent figure/table captions without real tabular data.
 - Plain ASCII punctuation only.{ext_note}
@@ -4685,40 +4806,25 @@ Strict Rules:
         except Exception as exc:
             logger.warning("General section '%s' failed: %s", sec_title, exc)
 
-        body = sanitize_section_output(raw_out) if raw_out else ""
-        candidate = validate_citations(f"{heading_prefix} {sec_title}\n\n{body}", all_sources) if body else ""
-        grounded = (
-            filter_grounded_general_section(
-                sec_title,
-                candidate,
-                grounding_corpus,
-                heading_prefix=heading_prefix,
-                allow_project_terms=genre_info["is_project"],
-            )
-            if candidate
-            else ""
+        grounded = _apply_all_general_section_filters(
+            sec_title,
+            raw_out,
+            all_sources,
+            grounding_corpus,
+            prior_sections,
+            heading_prefix=heading_prefix,
+            allow_project_terms=genre_info["is_project"],
+            from_raw_llm=True,
+        )
+        body_words_after = _section_body_word_count(grounded)
+        needs_regen = (
+            not grounded
+            or body_words_after < min_words
+            or is_boilerplate_closing_only(grounded)
         )
 
-        dropped_rep = 0
-        if grounded and prior_sections:
-            grounded, dropped_rep = drop_repetitive_sentences(
-                grounded, [b for _, b in prior_sections], overlap_threshold=0.60
-            )
-
-        body_words_after = (
-            len(
-                " ".join(
-                    ln for ln in grounded.splitlines() if ln.strip() and not ln.strip().startswith("#")
-                ).split()
-            )
-            if grounded
-            else 0
-        )
-        min_after_dedup = max(25, int(sec_target * 0.35))
-        too_short_after_dedup = dropped_rep > 0 and body_words_after < min_after_dedup
-
-        # Item 5 / Item 3: Regenerate once if empty or stripped too short by repetition filtering
-        if not grounded or too_short_after_dedup:
+        # Regenerate once when ALL filters + final sanitise step leave the section below minimum or closing-boilerplate
+        if needs_regen:
             dedup_regen_note = (
                 f"\n- Do not re-explain already-covered topics; refer back briefly and add new information only.\n{prior_coverage_block}"
                 if prior_coverage_block
@@ -4727,7 +4833,8 @@ Strict Rules:
             regen_prompt = f"""Rewrite ONLY the section '{heading_prefix} {sec_title}' strictly from the source text below (~{max(80, int(sec_target * 0.6))} words).
 Rules:
 - Start directly with '{heading_prefix} {sec_title}'.{framing_line}{dedup_regen_note}
-- Include ONLY facts explicitly stated in the source text below. Do NOT emit placeholders, figures, reader/critic claims, cultural generalizations, or invented statistics.
+- Include ONLY facts explicitly stated in the source text below. Add substantive details (not a single generic closing sentence).
+- NEVER emit bracketed meta-notes ('[implicit ...]', '[citation needed]', '[source]', '[n/a]'), placeholders, figures, reader/critic claims, cultural generalizations, or invented statistics.
 - Cite sources using only their numbered labels [n] from the source text.
 
 Source Text:
@@ -4741,30 +4848,24 @@ Source Text:
                 raise
             except Exception:
                 regen_raw = ""
-            regen_body = sanitize_section_output(regen_raw) if regen_raw else ""
-            if regen_body:
-                regen_candidate = validate_citations(
-                    f"{heading_prefix} {sec_title}\n\n{regen_body}", all_sources
-                )
-                regen_grounded = (
-                    filter_grounded_general_section(
-                        sec_title,
-                        regen_candidate,
-                        grounding_corpus,
-                        heading_prefix=heading_prefix,
-                        allow_project_terms=genre_info["is_project"],
-                    )
-                    if regen_candidate
-                    else ""
-                )
-                if regen_grounded and prior_sections:
-                    regen_grounded, _ = drop_repetitive_sentences(
-                        regen_grounded, [b for _, b in prior_sections], overlap_threshold=0.60
-                    )
-                if regen_grounded:
-                    grounded = regen_grounded
+            regen_grounded = _apply_all_general_section_filters(
+                sec_title,
+                regen_raw,
+                all_sources,
+                grounding_corpus,
+                prior_sections,
+                heading_prefix=heading_prefix,
+                allow_project_terms=genre_info["is_project"],
+                from_raw_llm=True,
+            )
+            regen_words = _section_body_word_count(regen_grounded)
+            if regen_grounded and regen_words >= min_words and not is_boilerplate_closing_only(regen_grounded):
+                grounded = regen_grounded
+            else:
+                # Still below minimum or boilerplate after one regeneration: remove heading and section entirely
+                grounded = ""
 
-        if grounded:
+        if grounded and _section_body_word_count(grounded) >= min_words and not is_boilerplate_closing_only(grounded):
             rendered_sections.append(grounded)
             prior_sections.append((sec_title, grounded))
             sections[idx]["completed"] = True
@@ -4783,8 +4884,24 @@ Source Text:
         })
 
     assembled_md = "\n\n".join(s for s in rendered_sections if s.strip())
+    assembled_md = strip_bracketed_meta_notes(assembled_md, is_college=False)
     assembled_md = strip_placeholders_and_empty_figures(assembled_md)
     renumbered_markdown, final_sources = filter_and_renumber_sources(assembled_md, all_sources)
+
+    # Re-verify section word minimums after final assembly sanitise & citation validation
+    final_chunks: list[str] = []
+    for chunk in re.split(r"(?:^|\n)(?=#{2,3}\s+)", renumbered_markdown.strip()):
+        c = chunk.strip()
+        if not c:
+            continue
+        first_ln = c.splitlines()[0].lstrip("# ").strip().lower()
+        req_min = sec_min_by_title.get(first_ln, 22)
+        if _section_body_word_count(c) >= req_min and not is_boilerplate_closing_only(c):
+            final_chunks.append(c)
+    if len(final_chunks) != len(rendered_sections):
+        renumbered_markdown, final_sources = filter_and_renumber_sources(
+            "\n\n".join(final_chunks).strip(), all_sources
+        )
 
     doc_title = clean_title(state.get("title") or topic, fallback_topic=topic)
     if not renumbered_markdown.lstrip().startswith("# "):

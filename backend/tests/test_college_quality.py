@@ -4882,8 +4882,10 @@ Numbered deployment steps:
         def fake_gen(prompt: str, **kwargs):
             prompts_seen.append(prompt)
             return (
-                "## Overview\n\nThis personal essay reflects on morning walks through the old market square [1].",
-                {"input_tokens": 10, "output_tokens": 15, "total_tokens": 25},
+                "## Overview\n\n"
+                "This personal essay reflects on morning walks through the old market square, "
+                "recounting quiet storefront shutters, cobblestones, and family conversations tied to each familiar corner of the neighborhood [1].",
+                {"input_tokens": 10, "output_tokens": 35, "total_tokens": 45},
             )
 
         with patch("app.agents.section_engine.generate_text", side_effect=fake_gen), patch(
@@ -4963,8 +4965,9 @@ Numbered deployment steps:
                 if "Rewrite ONLY the section" in prompt:
                     return (
                         "## Summary of Key Findings\n\n"
-                        "The letters home anchor the winter memories throughout the narrative [1].",
-                        {"input_tokens": 10, "output_tokens": 12, "total_tokens": 22},
+                        "The letters home anchor the winter memories throughout the narrative, tracing how handwritten envelopes, "
+                        "quiet coastal postmarks, and shared family recollections sustain emotional continuity across long snowy months away from home [1].",
+                        {"input_tokens": 10, "output_tokens": 35, "total_tokens": 45},
                     )
                 return (
                     "## Summary of Key Findings\n\n"
@@ -4982,9 +4985,10 @@ Numbered deployment steps:
                 "## Overview\n\n"
                 "[Insert diagram here: Fig. 1.1 - Theme Flow]\n\n"
                 "Fig. 1.1: Theme Flow\n\n"
-                "The essay examines letters written home during a snowy winter [1].\n\n"
+                "The essay examines letters written home during a snowy winter away from the coast, "
+                "exploring how physical distance, shifting seasonal memory, and quiet weekly correspondence shape the narrator's reflections throughout every difficult transition away from home [1].\n\n"
                 "[Add any additional contextual notes here.]",
-                {"input_tokens": 10, "output_tokens": 15, "total_tokens": 25},
+                {"input_tokens": 10, "output_tokens": 35, "total_tokens": 45},
             )
 
         with patch("app.agents.section_engine.generate_text", side_effect=fake_gen), patch(
@@ -5130,7 +5134,7 @@ Numbered deployment steps:
         sec1 = (
             "## Working Principle\n\n"
             "When sunlight strikes a silicon p-n junction, photons excite electrons across the depletion layer "
-            "to generate direct electric current [1]."
+            "to generate direct electric current, establishing the fundamental voltage difference across wafer contacts for external loads [1]."
         )
         cov = format_prior_coverage_summary([("Working Principle", sec1)])
         self.assertIn("do not re-explain; refer back briefly and add new information only", cov)
@@ -5163,14 +5167,14 @@ Numbered deployment steps:
             if "Section Heading: ## Working Principle" in prompt:
                 return (
                     sec1,
-                    {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+                    {"input_tokens": 10, "output_tokens": 30, "total_tokens": 40},
                 )
             if "Rewrite ONLY the section '## Cell Architecture'" in prompt:
                 return (
                     "## Cell Architecture\n\n"
-                    "Building on the earlier junction principle, monocrystalline PERC designs add rear dielectric layers "
-                    "to cut recombination losses cleanly [1].",
-                    {"input_tokens": 10, "output_tokens": 22, "total_tokens": 32},
+                    "Building on the earlier junction principle, monocrystalline PERC designs add rear dielectric layers, "
+                    "selective laser-fired contacts, and textured anti-reflective coatings to cut carrier recombination losses cleanly [1].",
+                    {"input_tokens": 10, "output_tokens": 32, "total_tokens": 42},
                 )
             # First attempt repeats Section 1 verbatim/paraphrased
             return (
@@ -5237,6 +5241,224 @@ Numbered deployment steps:
         self.assertEqual(len(mixed_few), 4)
         self.assertEqual([s["url"] for s in mixed_few[:2]], [other_2[0]["url"], other_2[1]["url"]])
         self.assertEqual([s["url"] for s in mixed_few[2:]], [social_items[0]["url"], social_items[-1]["url"]])
+
+    def test_regression_short_closing_boilerplate_section_regenerated_or_removed(self):
+        """Item 1: A section reduced to a single generic closing sentence or below minimum after all filters triggers regenerate-once and removes the section+heading if still below minimum/boilerplate."""
+        from app.agents.section_engine import is_boilerplate_closing_only, run_section_pipeline
+
+        self.assertTrue(
+            is_boilerplate_closing_only(
+                "## Section\n\nOverall, these mechanisms play an important role in solar technology."
+            )
+        )
+
+        web_sources = [
+            {
+                "title": "Photovoltaic Conversion Basics",
+                "url": "https://energy.gov/solar-conversion",
+                "content": (
+                    "Photons strike doped silicon crystals to release charge carriers across the junction electric field, "
+                    "producing direct current routed through silver busbars and bypass diodes in modern rooftop panels."
+                ),
+            }
+        ]
+        regen_calls = {"count": 0}
+
+        def fake_gen(prompt: str, **kwargs):
+            if "Section Heading: ## Introduction" in prompt:
+                return (
+                    "## Introduction\n\n"
+                    "Photons strike doped silicon crystals to release charge carriers across the junction electric field, "
+                    "producing direct current routed through silver busbars and bypass diodes in modern rooftop solar installations [1].",
+                    {"input_tokens": 10, "output_tokens": 35, "total_tokens": 45},
+                )
+            if "Rewrite ONLY the section '## How Solar Panels Convert Sunlight into Electricity'" in prompt:
+                regen_calls["count"] += 1
+                return (
+                    "## How Solar Panels Convert Sunlight into Electricity\n\n"
+                    "Overall, these processes play an important role in renewable power.",
+                    {"input_tokens": 10, "output_tokens": 15, "total_tokens": 25},
+                )
+            return (
+                "## How Solar Panels Convert Sunlight into Electricity\n\n"
+                "Photons strike doped silicon crystals to release charge carriers across the junction electric field to produce direct current [1]. "
+                "Overall, these mechanisms remain vital in modern energy systems.",
+                {"input_tokens": 10, "output_tokens": 30, "total_tokens": 40},
+            )
+
+        with patch("app.agents.section_engine.generate_text", side_effect=fake_gen), patch(
+            "app.agents.section_engine._collect_sources", return_value=web_sources
+        ):
+            res = run_section_pipeline(
+                {
+                    "topic": "How solar panels work",
+                    "context": "",
+                    "report_type": "auto",
+                    "length": "short",
+                    "outline": [
+                        {"level": 1, "title": "Introduction", "target_words": 150},
+                        {"level": 1, "title": "How Solar Panels Convert Sunlight into Electricity", "target_words": 150},
+                    ],
+                },
+                emit=lambda ev: None,
+                is_cancelled=lambda: False,
+            )
+
+        md = res["report"]
+        self.assertEqual(regen_calls["count"], 1)
+        self.assertIn("## Introduction", md)
+        self.assertNotIn("## How Solar Panels Convert Sunlight into Electricity", md)
+        self.assertNotIn("Overall, these", md)
+
+    def test_regression_dangling_anaphoric_followups_dropped_after_sentence_removal(self):
+        """Item 2: Sentences opening with anaphoric phrases ('Modern modules mitigate this effect...', 'This process...', 'It...') are dropped when their antecedent sentence was dropped."""
+        from app.agents.section_engine import drop_repetitive_sentences, filter_grounded_general_section
+        from app.text import validate_citations
+
+        prior = [
+            "## Section 1\n\n"
+            "Elevated cell operating temperatures trigger thermal recombination losses that drop open-circuit voltage in silicon wafers."
+        ]
+        curr = (
+            "## Thermal Behavior\n\n"
+            "Elevated operating temperatures trigger thermal recombination losses and drop open-circuit voltage in silicon wafers. "
+            "Modern modules mitigate this effect through passivated emitter rear contacts. "
+            "This improvement helps sustain midday power output. "
+            "Aluminum backsheets dissipate absorbed heat to external air cleanly."
+        )
+        deduped, dropped = drop_repetitive_sentences(curr, prior, overlap_threshold=0.60)
+        self.assertGreaterEqual(dropped, 2)
+        self.assertNotIn("Modern modules mitigate this effect", deduped)
+        self.assertNotIn("This improvement helps sustain", deduped)
+        self.assertIn("Aluminum backsheets dissipate absorbed heat", deduped)
+
+        # Also test dangling anaphor cleanup when validate_citations drops the antecedent sentence
+        sources = [{"id": 1, "number": 1, "title": "Cell Design", "url": "https://nrel.gov/cell", "content": "Aluminum backsheets cool modules."}]
+        cited_md = (
+            "## Cooling\n\n"
+            "High irradiance accelerates thermal voltage decay [9†L1-L3]. "
+            "Modern modules mitigate this effect via ventilation gaps. "
+            "Aluminum backsheets cool modules passively [1]."
+        )
+        cleaned = validate_citations(cited_md, sources)
+        self.assertNotIn("High irradiance", cleaned)
+        self.assertNotIn("Modern modules mitigate this effect", cleaned)
+        self.assertIn("Aluminum backsheets cool modules passively [1].", cleaned)
+
+        grounded = filter_grounded_general_section(
+            "Reception",
+            "## Reception\n\nReddit forums reported this effect caused 50% drops. Modern modules mitigate this effect easily. Aluminum backsheets cool panels.",
+            "Aluminum backsheets cool panels.",
+        )
+        self.assertNotIn("Modern modules mitigate this effect", grounded)
+        self.assertIn("Aluminum backsheets cool panels.", grounded)
+
+    def test_regression_meta_annotations_stripped_and_pdf_bullets_aligned(self):
+        """Item 3: Strip '[implicit ...]', '[citation needed]', '[source]', '[n/a]' from normal mode output & prompts, and keep all PDF bullet items uniformly indented."""
+        import io
+        from pypdf import PdfReader
+        from app.agents.section_engine import run_section_pipeline
+        from app.export import markdown_to_pdf
+        from app.text import strip_bracketed_meta_notes
+
+        raw = (
+            "## Construction\n\n"
+            "- Encapsulant EVA layers protect silicon wafers [implicit from standard construction].\n"
+            "- Tempered glass resists hail impact [citation needed].\n"
+            "- Junction boxes route output cables [source] cleanly [n/a].\n"
+            "- Aluminum frames stiffen panels [1]."
+        )
+        cleaned = strip_bracketed_meta_notes(raw, is_college=False)
+        self.assertNotIn("implicit", cleaned.lower())
+        self.assertNotIn("citation needed", cleaned.lower())
+        self.assertNotIn("[source]", cleaned.lower())
+        self.assertNotIn("[n/a]", cleaned.lower())
+        self.assertIn("[1]", cleaned)
+
+        prompts_seen: list[str] = []
+
+        def fake_gen(prompt: str, **kwargs):
+            prompts_seen.append(prompt)
+            return (
+                "## Overview\n\n"
+                "- Solar panels use laminated tempered glass fronts, ethylene vinyl acetate encapsulants, doped silicon wafers, and anodized aluminum perimeter frames for structural rigidity [implicit from standard construction].\n"
+                "- Silver gridlines collect photogenerated electrons across the illuminated cell face while rear busbars carry current into weatherproof junction boxes [source].\n"
+                "- Bypass diodes wired in parallel protect shaded cell strings against destructive hot-spot heating during partial cloud cover [1].",
+                {"input_tokens": 10, "output_tokens": 50, "total_tokens": 60},
+            )
+
+        sources = [{"title": "PV Module Construction", "url": "https://energy.gov/module", "content": "Tempered glass, silver gridlines, silicon wafers, and bypass diodes build solar modules."}]
+        with patch("app.agents.section_engine.generate_text", side_effect=fake_gen), patch(
+            "app.agents.section_engine._collect_sources", return_value=sources
+        ):
+            res = run_section_pipeline(
+                {
+                    "topic": "How solar panels work",
+                    "context": "",
+                    "report_type": "auto",
+                    "length": "short",
+                    "outline": [{"level": 1, "title": "Overview", "target_words": 120}],
+                },
+                emit=lambda ev: None,
+                is_cancelled=lambda: False,
+            )
+
+        self.assertTrue(any("[implicit" in p and "[citation needed]" in p for p in prompts_seen))
+        self.assertNotIn("[implicit", res["report"])
+        self.assertNotIn("[source]", res["report"])
+
+        pdf_bytes = markdown_to_pdf(res["report"], topic="How solar panels work", sources=res["sources"], report_type="auto")
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        bullet_xs: list[float] = []
+        item_text_xs: list[float] = []
+
+        def _visitor(text: str, cm, tm, fontDict, fontSize):
+            s = text.strip()
+            if s == "•":
+                bullet_xs.append(round(tm[4], 2))
+            elif any(s.startswith(prefix) for prefix in ("Solar panels use", "Silver gridlines", "Bypass diodes")):
+                item_text_xs.append(round(tm[4], 2))
+
+        for page in reader.pages:
+            page.extract_text(visitor_text=_visitor)
+
+        self.assertEqual(len(bullet_xs), 3)
+        self.assertEqual(len(set(bullet_xs)), 1)
+        self.assertEqual(len(item_text_xs), 3)
+        self.assertEqual(len(set(item_text_xs)), 1)
+
+    def test_regression_numeric_citations_require_source_overlap_on_full_text(self):
+        """Item 4: Numeric+unit/% sentences citing a full-text source without significant claim overlap drop the marker (and drop non-general-knowledge stats), while short snippets skip the check."""
+        from app.text import validate_citations
+
+        doping_full_text = (
+            "Phosphorus doping alters crystalline silicon polarity by diffusing pentavalent donor atoms into wafers "
+            "inside high-temperature diffusion furnaces during semiconductor fabrication. "
+            "This n-type emitter diffusion creates excess free electrons near the sunlit surface and tunes sheet resistance for metal screen printing."
+        )
+        temp_coeff_full_text = (
+            "Crystalline photovoltaic modules suffer temperature-related power losses typically kept below 0.3% per degree Celsius "
+            "under standardized thermal test conditions through heterojunction and TOPCon cell architectures."
+        )
+        short_snippet_only = "Phosphorus doping guide for silicon cells."
+
+        sources_full_doping = [{"id": 1, "number": 1, "title": "Phosphorus Doping", "url": "https://example.org/doping", "content": doping_full_text}]
+        bad_stat = "Modern modules keep temperature-related losses below 0.3% per °C [1]."
+        res_bad = validate_citations(bad_stat, sources_full_doping)
+        self.assertEqual(res_bad, "")
+
+        # General knowledge hedged numeric statement without % drops the bad marker but preserves the sentence
+        general_stat = "Residential panels typically operate for around 25 years [1]."
+        res_gen = validate_citations(general_stat, sources_full_doping)
+        self.assertEqual(res_gen, "Residential panels typically operate for around 25 years.")
+
+        # Matching full-text source keeps the marker and sentence intact
+        sources_matching = [{"id": 1, "number": 1, "title": "Thermal Losses", "url": "https://example.org/thermal", "content": temp_coeff_full_text}]
+        self.assertEqual(validate_citations(bad_stat, sources_matching), bad_stat)
+
+        # Short snippet only -> numeric check skipped
+        sources_short = [{"id": 1, "number": 1, "title": "Phosphorus Doping", "url": "https://example.org/short", "content": short_snippet_only}]
+        self.assertEqual(validate_citations(bad_stat, sources_short), bad_stat)
 
 
 if __name__ == "__main__":

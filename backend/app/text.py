@@ -164,10 +164,11 @@ def prepare_report(
     if not normalized:
         title = clean_title("", fallback_topic=topic)
         return title, ""
+    is_template = is_college_template_report(report_type, topic, normalized)
+    if not is_template:
+        normalized = strip_bracketed_meta_notes(normalized, is_college=False)
     if sources is not None:
         normalized = validate_citations(normalized, sources)
-
-    is_template = is_college_template_report(report_type, topic, normalized)
     if not is_template:
         normalized = strip_heading_numbering(normalized)
 
@@ -298,6 +299,200 @@ _ABBREV_PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NUM_WITH_UNIT_RE = re.compile(
+    r"\b\d+(?:[.,]\d+)?\s*(?:"
+    r"%|percent\b|"
+    r"(?:°\s*[CFK]|degrees?\s+[CFK]|deg\s*[CFK])\b|"
+    r"(?:k|M|G|T|m|u|µ|n)?(?:W|Wh|kWh|MWh|GWh|V|mV|kV|A|mA|Hz|kHz|MHz|GHz|J|kJ|MJ|eV|Pa|kPa|MPa|GPa|mm|cm|km|nm|µm|um|kg|mg|ms|µs|us|hrs?|hours?|days?|weeks?|months?|years?)\b"
+    r")"
+    r"|\$\s*\d+(?:[.,]\d+)?(?:\s*/\s*[A-Za-z]+)?",
+    re.IGNORECASE,
+)
+
+_NUM_GENERIC_TERMS = {
+    "about", "above", "across", "after", "against", "also", "although", "among", "around",
+    "based", "because", "before", "below", "between", "both", "called", "cell", "cells",
+    "could", "data", "device", "devices", "does", "during", "each", "either", "energy",
+    "even", "every", "find", "first", "found", "from", "general", "have", "here", "high",
+    "however", "into", "large", "larger", "level", "levels", "made", "make", "many",
+    "mean", "modern", "module", "modules", "more", "most", "much", "near", "need",
+    "only", "other", "over", "panel", "panels", "power", "present", "rate", "rates",
+    "roughly", "same", "second", "several", "should", "show", "shown", "shows", "since",
+    "solar", "some", "standard", "still", "such", "study", "studies", "system", "systems",
+    "than", "that", "their", "them", "then", "there", "these", "they", "this", "those",
+    "though", "through", "time", "typically", "under", "unit", "units", "until", "used",
+    "using", "usually", "value", "values", "very", "well", "were", "what", "when",
+    "where", "which", "while", "with", "within", "without", "work", "works", "would",
+}
+
+_ANAPHORIC_OPENERS_RE = re.compile(r"^(?:This|These|Such|That|It|They)\b")
+_ANAPHORIC_DOC_EXEMPT_RE = re.compile(
+    r"^(?:This\s+(?:essay|article|poem|report|document|study|section|chapter|overview|analysis)|"
+    r"It\s+is\s+(?:important|worth|notable|clear|possible|evident|common|essential)\s+(?:to|that))\b",
+    re.IGNORECASE,
+)
+_ANAPHORIC_DEMONSTRATIVE_CLAUSE_RE = re.compile(
+    r"^[^.!?,;]{0,65}\b(?:this|these|such)\s+([A-Za-z][A-Za-z-]+)\b",
+    re.IGNORECASE,
+)
+_ANAPHORIC_GENERIC_NOUNS = {
+    "section", "chapter", "report", "essay", "article", "document", "study",
+    "case", "point", "way", "time", "year", "period", "stage",
+}
+_ANAPHORIC_VERB_FOLLOWERS = {
+    "is", "are", "was", "were", "has", "have", "had", "can", "could", "will",
+    "would", "may", "might", "must", "shall", "should", "does", "did", "helps",
+    "makes", "allows", "enables", "causes", "leads", "means", "shows",
+    "reduces", "increases", "creates", "forms", "produces", "keeps", "occurs",
+}
+_META_NOTE_BRACKET_RE = re.compile(r"\[([^\]\[\n]{1,140})\](?![\(:])")
+
+
+def _stem_sig_term(word: str) -> str:
+    w = word.lower().strip("-'")
+    if len(w) <= 3:
+        return w
+    if w.endswith("ies") and len(w) > 5:
+        w = w[:-3] + "y"
+    elif w.endswith("ing") and len(w) > 5:
+        w = w[:-3]
+    elif w.endswith("ed") and len(w) > 5:
+        w = w[:-2]
+    elif w.endswith("es") and len(w) > 5:
+        w = w[:-2]
+    elif w.endswith("s") and len(w) > 4:
+        w = w[:-1]
+    if w.endswith("e") and len(w) > 5:
+        w = w[:-1]
+    return w
+
+
+def strip_bracketed_meta_notes(markdown: str, *, is_college: bool = False) -> str:
+    """In normal mode, strip bracketed editorial meta-notes like '[implicit ...]', '[citation needed]', '[source]', '[n/a]'."""
+    if not markdown or is_college:
+        return markdown or ""
+
+    out_lines: list[str] = []
+    in_code = False
+
+    def _clean_line_brackets(line: str) -> str:
+        # Preserve inline code spans (`...`)
+        code_spans: list[str] = []
+
+        def _hold_code(m: re.Match[str]) -> str:
+            idx = len(code_spans)
+            code_spans.append(m.group(0))
+            return f"@@CODE{idx}@@"
+
+        protected = re.sub(r"`[^`\n]+`", _hold_code, line)
+
+        def _repl_bracket(m: re.Match[str]) -> str:
+            inner = m.group(1).strip()
+            # Keep markdown task checkboxes
+            if inner in ("", "x", "X") and re.match(r"^\s*[-*+]\s+\[[ xX]?\]", line):
+                return m.group(0)
+            # Keep numeric citations [1], [1, 2], [1; 2]
+            if re.match(r"^\d+(?:\s*[,;]\s*\d+)*$", inner):
+                return m.group(0)
+            # Keep image alt markers ![alt](url) handled by lookbehind check
+            if m.start() > 0 and protected[m.start() - 1] == "!":
+                return m.group(0)
+            # Strip any alphabetic editorial/meta-note inside brackets
+            if re.search(r"[A-Za-z]", inner):
+                return ""
+            return m.group(0)
+
+        cleaned = _META_NOTE_BRACKET_RE.sub(_repl_bracket, protected)
+        cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)
+        cleaned = re.sub(r" {2,}", " ", cleaned).rstrip()
+        for idx, code_tok in enumerate(code_spans):
+            cleaned = cleaned.replace(f"@@CODE{idx}@@", code_tok)
+        return cleaned
+
+    for raw_line in markdown.splitlines():
+        st = raw_line.strip()
+        if st.startswith("```"):
+            in_code = not in_code
+            out_lines.append(raw_line)
+            continue
+        if in_code or re.match(r"^\[[^\]]+\]:\s*\S+", st):
+            out_lines.append(raw_line)
+            continue
+        if not st:
+            out_lines.append("")
+            continue
+        cleaned = _clean_line_brackets(raw_line)
+        # Drop bullets left empty after stripping the sole meta-note
+        if re.match(r"^\s*(?:[-*+\u2022]|\d+[.)])\s*$", cleaned):
+            continue
+        if cleaned.strip():
+            out_lines.append(cleaned)
+
+    res = "\n".join(out_lines)
+    res = re.sub(r"\n{3,}", "\n\n", res)
+    return res.strip()
+
+
+def _is_dangling_anaphor(sentence: str, preceding_text: str) -> bool:
+    """Return True if sentence opens with an unresolved anaphoric reference after an earlier sentence was dropped."""
+    s = (sentence or "").strip()
+    if not s or _ANAPHORIC_DOC_EXEMPT_RE.match(s):
+        return False
+
+    prec_low = (preceding_text or "").lower()
+    prec_stems = {_stem_sig_term(w) for w in re.findall(r"[a-z]{3,}", prec_low)}
+
+    if _ANAPHORIC_OPENERS_RE.match(s):
+        # Match explicit "This/These/Such/That <noun>" when noun stem is missing from remaining preceding text
+        m_np = re.match(r"^(?:This|These|Such|That)\s+([A-Za-z][A-Za-z-]+)\b", s)
+        if m_np:
+            noun = m_np.group(1).lower()
+            if noun in _ANAPHORIC_VERB_FOLLOWERS:
+                return True
+            if noun in _ANAPHORIC_GENERIC_NOUNS:
+                return False
+            if not prec_low or _stem_sig_term(noun) not in prec_stems:
+                return True
+            return False
+        return True
+
+    m_clause = _ANAPHORIC_DEMONSTRATIVE_CLAUSE_RE.match(s)
+    if m_clause:
+        noun = m_clause.group(1).lower()
+        if noun in _ANAPHORIC_GENERIC_NOUNS:
+            return False
+        if not prec_low or _stem_sig_term(noun) not in prec_stems:
+            return True
+        return False
+
+    return False
+
+
+def apply_anaphoric_followup_cleanup(
+    sentences: list[str],
+    keep_mask: list[bool],
+    *,
+    prior_kept_text: str = "",
+    prev_dropped: bool = False,
+) -> tuple[list[str], bool]:
+    """Filter sentences and cascade-drop immediately following dangling anaphoric sentences whose antecedent was dropped."""
+    kept: list[str] = []
+    last_dropped = prev_dropped
+    preceding = prior_kept_text
+
+    for sent, keep in zip(sentences, keep_mask):
+        if not keep:
+            last_dropped = True
+            continue
+        if last_dropped and _is_dangling_anaphor(sent, preceding):
+            last_dropped = True
+            continue
+        kept.append(sent)
+        preceding = (preceding + " " + sent).strip() if preceding else sent
+        last_dropped = False
+
+    return kept, last_dropped
+
 
 def normalise_citation_markers(text: str) -> str:
     """Normalise OpenAI-style leaked citation markers like [4†L1-L7] or 【4†L1-L7】 to [4]."""
@@ -338,8 +533,8 @@ def _split_sentences_preserve(text: str) -> list[str]:
     return sentences
 
 
-def _valid_source_id_set(sources: list[dict[str, Any]] | None) -> set[int]:
-    valid: set[int] = set()
+def _build_id_to_source_map(sources: list[dict[str, Any]] | None) -> dict[int, dict[str, Any]]:
+    mapping: dict[int, dict[str, Any]] = {}
     for idx, src in enumerate(sources or [], start=1):
         if not isinstance(src, dict):
             continue
@@ -348,44 +543,112 @@ def _valid_source_id_set(sources: list[dict[str, Any]] | None) -> set[int]:
             val = src.get(key)
             if val is not None:
                 try:
-                    valid.add(int(val))
+                    mapping[int(val)] = src
                     assigned = True
                 except (ValueError, TypeError):
                     pass
         if not assigned:
-            valid.add(idx)
+            mapping[idx] = src
         orig_ids = src.get("orig_ids")
         if isinstance(orig_ids, list):
             for oid in orig_ids:
                 try:
-                    valid.add(int(oid))
+                    mapping.setdefault(int(oid), src)
                 except (ValueError, TypeError):
                     pass
-    return valid
+    return mapping
 
 
-def _clean_sentence_citations(sentence: str, valid_ids: set[int]) -> str | None:
-    """Validate [n] markers in a sentence against valid_ids.
+def _valid_source_id_set(sources: list[dict[str, Any]] | None) -> set[int]:
+    return set(_build_id_to_source_map(sources).keys())
+
+
+def _source_has_full_text(src: dict[str, Any]) -> tuple[bool, str]:
+    """Return (has_full_text, combined_text). Skip numeric term check when only a short snippet (<250 chars) is stored."""
+    raw_full = str(src.get("raw_content") or src.get("full_text") or "").strip()
+    content_str = str(src.get("content") or "").strip()
+    body = raw_full if len(raw_full) >= len(content_str) else content_str
+    has_full = bool(raw_full) or len(content_str) >= 250
+    combined = f"{src.get('title') or ''} {body}".strip()
+    return has_full, combined
+
+
+def _numeric_sentence_matches_source(sentence: str, src: dict[str, Any]) -> bool:
+    """When full retrieved text is stored, verify a numeric+unit/% sentence shares significant claim terms with src."""
+    has_full, src_text = _source_has_full_text(src)
+    if not has_full:
+        return True
+    src_low = src_text.lower()
+    src_stems = {_stem_sig_term(w) for w in re.findall(r"[a-z]{3,}", src_low)}
+
+    clean_sent = re.sub(r"\[\d+\]", " ", sentence.lower())
+    claim_terms = [
+        _stem_sig_term(w)
+        for w in re.findall(r"[a-z]{4,}", clean_sent)
+        if w not in _NUM_GENERIC_TERMS
+    ]
+    claim_unique = list(dict.fromkeys(claim_terms))
+    if not claim_unique:
+        return True
+
+    matched_terms = sum(1 for t in claim_unique if t in src_stems)
+    nums_in_sent = re.findall(r"\d+(?:\.\d+)?", clean_sent)
+    matched_num = any(num in src_low for num in nums_in_sent)
+
+    if matched_terms >= 2:
+        return True
+    if len(claim_unique) == 1 and matched_terms == 1:
+        return True
+    if matched_num and matched_terms >= 1:
+        return True
+    return False
+
+
+def _is_general_knowledge_numeric_sentence(sentence: str) -> bool:
+    """Broad qualitative/textbook facts (without % or precise threshold measurements) may survive marker removal."""
+    low = sentence.lower()
+    if "%" in low or re.search(r"\bpercent\b", low):
+        return False
+    if re.search(r"\b(?:below|under|exceed(?:s|ed)?|less\s+than|more\s+than|at\s+least)\s+\d+(?:\.\d+)?", low):
+        return False
+    if re.search(r"\d+\.\d+", low) and not re.search(r"\b(?:typically|roughly|approximately|about|around)\b", low):
+        return False
+    return bool(re.search(r"\b(?:typically|usually|generally|roughly|approximately|about|around|conventionally)\b", low))
+
+
+def _clean_sentence_citations(
+    sentence: str,
+    valid_ids: set[int],
+    id_to_source: dict[int, dict[str, Any]] | None = None,
+) -> str | None:
+    """Validate [n] markers in a sentence against valid_ids and source numeric support.
 
     - Sentences with zero citation markers are kept unchanged.
-    - Invalid [n] markers are removed.
-    - If a sentence had citation marker(s) and none remain valid, drop the sentence (return None).
+    - Invalid [n] markers (missing ID or numeric+unit mismatch against stored full text) are removed.
+    - If a sentence had citation marker(s) and none remain valid, drop the sentence unless it is general knowledge.
     """
     matches = list(_CITATION_PATTERN.finditer(sentence))
     if not matches:
         return sentence
 
+    is_numeric_unit = bool(_NUM_WITH_UNIT_RE.search(sentence))
     valid_kept = 0
     had_invalid = False
+    had_numeric_mismatch = False
 
     def _replace_bracket(match: re.Match[str]) -> str:
-        nonlocal valid_kept, had_invalid
+        nonlocal valid_kept, had_invalid, had_numeric_mismatch
         raw_nums = [x.strip() for x in re.split(r"[,;]", match.group(1)) if x.strip()]
         kept_nums: list[int] = []
         for tok in raw_nums:
             if tok.isdigit():
                 num = int(tok)
                 if num in valid_ids:
+                    if is_numeric_unit and id_to_source and num in id_to_source:
+                        if not _numeric_sentence_matches_source(sentence, id_to_source[num]):
+                            had_invalid = True
+                            had_numeric_mismatch = True
+                            continue
                     kept_nums.append(num)
                     valid_kept += 1
                 else:
@@ -396,30 +659,36 @@ def _clean_sentence_citations(sentence: str, valid_ids: set[int]) -> str | None:
 
     cleaned = _CITATION_PATTERN.sub(_replace_bracket, sentence)
     if valid_kept == 0 and had_invalid:
+        if had_numeric_mismatch and _is_general_knowledge_numeric_sentence(cleaned):
+            cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)
+            cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+            return cleaned if cleaned else None
         return None
     if had_invalid:
         cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)
         cleaned = re.sub(r"([,;:])\s*([.,;:])", r"\2", cleaned)
         cleaned = re.sub(r" {2,}", " ", cleaned).strip()
-        # Ensure we don't return a bare punctuation fragment
         if not re.sub(r"\[\d+\]", "", cleaned).strip(" .,;:!?\"'()[]-"):
             return None
     return cleaned
 
 
 def validate_citations(markdown: str, sources: list[dict[str, Any]] | None) -> str:
-    """Normalise [n†...] markers to [n] and drop invalid citations and sentences left uncited."""
+    """Normalise [n†...] markers to [n], verify numeric/existence support, and prune dangling anaphors."""
     if not markdown:
         return ""
     normalised = normalise_citation_markers(markdown)
     if sources is None:
         return normalised
 
-    valid_ids = _valid_source_id_set(sources)
+    id_to_source = _build_id_to_source_map(sources)
+    valid_ids = set(id_to_source.keys())
     lines = normalised.splitlines()
     out_lines: list[str] = []
     in_code = False
     in_sources_block = False
+    prev_dropped = False
+    section_kept_text = ""
 
     for line in lines:
         stripped = line.strip()
@@ -438,6 +707,8 @@ def validate_citations(markdown: str, sources: list[dict[str, Any]] | None) -> s
         if in_sources_block:
             if re.match(r"^#{1,4}\s+\S", stripped):
                 in_sources_block = False
+                prev_dropped = False
+                section_kept_text = ""
             else:
                 out_lines.append(line)
                 continue
@@ -445,26 +716,45 @@ def validate_citations(markdown: str, sources: list[dict[str, Any]] | None) -> s
         if not stripped:
             out_lines.append("")
             continue
-        if stripped.startswith("#") or stripped.startswith("|") or re.match(r"^\[\d{1,4}\]\s+\S", stripped):
+        if stripped.startswith("#"):
+            prev_dropped = False
+            section_kept_text = ""
+            out_lines.append(line)
+            continue
+        if stripped.startswith("|") or re.match(r"^\[\d{1,4}\]\s+\S", stripped):
             out_lines.append(line)
             continue
 
-        list_m = re.match(r"^(\s*(?:[-*+]|\d+[.)])\s+)(.*)$", line)
+        list_m = re.match(r"^(\s*(?:[-*+\u2022]|\d+[.)])\s+)(.*)$", line)
         if list_m:
             prefix, content = list_m.group(1), list_m.group(2).strip()
             sents = _split_sentences_preserve(content)
-            kept_sents = [c for s in sents if (c := _clean_sentence_citations(s, valid_ids)) is not None]
+            cleaned_pairs = [_clean_sentence_citations(s, valid_ids, id_to_source) for s in sents]
+            cand_sents = [c if c is not None else s for s, c in zip(sents, cleaned_pairs)]
+            keep_mask = [c is not None for c in cleaned_pairs]
+            kept_sents, prev_dropped = apply_anaphoric_followup_cleanup(
+                cand_sents, keep_mask, prior_kept_text=section_kept_text, prev_dropped=prev_dropped
+            )
             if kept_sents:
-                out_lines.append(prefix + " ".join(kept_sents))
+                joined_s = " ".join(kept_sents)
+                section_kept_text = (section_kept_text + " " + joined_s).strip()
+                out_lines.append(prefix + joined_s)
             continue
 
         sents = _split_sentences_preserve(stripped)
         if not sents:
             continue
-        kept_sents = [c for s in sents if (c := _clean_sentence_citations(s, valid_ids)) is not None]
+        cleaned_pairs = [_clean_sentence_citations(s, valid_ids, id_to_source) for s in sents]
+        cand_sents = [c if c is not None else s for s, c in zip(sents, cleaned_pairs)]
+        keep_mask = [c is not None for c in cleaned_pairs]
+        kept_sents, prev_dropped = apply_anaphoric_followup_cleanup(
+            cand_sents, keep_mask, prior_kept_text=section_kept_text, prev_dropped=prev_dropped
+        )
         if kept_sents:
             leading_ws = line[: len(line) - len(line.lstrip(" "))]
-            out_lines.append(leading_ws + " ".join(kept_sents))
+            joined_s = " ".join(kept_sents)
+            section_kept_text = (section_kept_text + " " + joined_s).strip()
+            out_lines.append(leading_ws + joined_s)
 
     result = "\n".join(out_lines)
     result = re.sub(r"\n{3,}", "\n\n", result)

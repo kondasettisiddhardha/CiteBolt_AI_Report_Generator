@@ -59,7 +59,7 @@ Strict Quality and Citation Rules:
 - Every citation [n] must point to a source whose fetched text actually contains and supports the claim. Remove or soften any claim not supported by its source.
 - Describe uploaded documents accurately as what they are (e.g. an essay, article, poem, or document) and NEVER describe an essay/article/poem as a "project", "system", "platform", "local deployment", or "engineering report" unless the user explicitly said so.
 - NEVER invent reader reactions, Substack/forum comments, critics, therapeutic/practical use, adoption claims, statistics, or named cultural traditions not present in the sources or user-supplied text.
-- NEVER output placeholders such as '[Insert diagram here...]' or '[Add your ... here.]'. If no external web sources were found, state so plainly in Limitations instead of citing unrelated pages.
+- NEVER output placeholders such as '[Insert diagram here...]' or '[Add your ... here.]', and NEVER write bracketed meta-notes or editorial annotations such as '[implicit ...]', '[citation needed]', '[source]', or '[n/a]'. If no external web sources were found, state so plainly in Limitations instead of citing unrelated pages.
 - Risk or security claims need an independent non-vendor source; if only vendor sources exist, state so explicitly in the Limitations section.
 - For tool or product topics, always include a Markdown comparison table with the columns:
   | Tool | Best for | Free tier or price | Main limitation |
@@ -221,13 +221,15 @@ def writer_node(state: ResearchState) -> ResearchState:
                 )
 
             from app.agents.section_engine import (
+                _section_body_word_count,
                 drop_repetitive_sentences,
                 filter_grounded_general_section,
                 infer_document_genre,
+                is_boilerplate_closing_only,
                 renumber_ordered_lists,
                 strip_placeholders_and_empty_figures,
             )
-            from app.text import validate_citations
+            from app.text import strip_bracketed_meta_notes, validate_citations
 
             if report_type_clean not in {"college", "template"}:
                 genre_info = infer_document_genre(
@@ -239,6 +241,7 @@ def writer_node(state: ResearchState) -> ResearchState:
                 corpus = f"{topic}\n{state.get('context') or ''}\n" + "\n".join(
                     f"{s.get('title', '')} {s.get('content', '')}" for s in (state.get("sources") or [])
                 )
+                report = strip_bracketed_meta_notes(report, is_college=False)
                 report = strip_placeholders_and_empty_figures(report)
                 report = validate_citations(report, state.get("sources") or [])
                 chunks = [c for c in re.split(r"(?:\n|^)(?=#{1,3}\s+)", report) if c.strip()] if "re" in globals() else [report]
@@ -258,7 +261,7 @@ def writer_node(state: ResearchState) -> ResearchState:
                         )
                         if kept and prior_chunk_texts:
                             kept, _ = drop_repetitive_sentences(kept, prior_chunk_texts, overlap_threshold=0.60)
-                        if kept:
+                        if kept and _section_body_word_count(kept) > 0 and not is_boilerplate_closing_only(kept):
                             cleaned_chunks.append(kept)
                             prior_chunk_texts.append(kept)
                 report = renumber_ordered_lists("\n\n".join(cleaned_chunks).strip())
