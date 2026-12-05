@@ -101,7 +101,11 @@ export default function Examples() {
     () => extractCollegeChapters(COLLEGE_OUTLINE_TEMPLATE),
     [],
   );
-  const totalTemplateSections = COLLEGE_OUTLINE_TEMPLATE.length;
+  const totalChapterSections = useMemo(
+    () => chapterBreakdown.reduce((sum, ch) => sum + ch.sectionCount, 0),
+    [chapterBreakdown],
+  );
+  const totalTemplateEntries = COLLEGE_OUTLINE_TEMPLATE.length;
 
   useEffect(() => {
     document.title = "Examples — CiteBolt";
@@ -304,7 +308,7 @@ export default function Examples() {
       </section>
       )}
 
-      {/* Static Sample Card: College project report (always visible, read-only) */}
+      {/* Static Sample Card: College project report */}
       <section className="mt-8 rounded-2xl border border-line bg-surface p-5 sm:p-7 shadow-sm space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
           <div className="min-w-0 space-y-2">
@@ -315,28 +319,42 @@ export default function Examples() {
               </span>
               <span>{chapterBreakdown.length} chapters</span>
               <span aria-hidden="true">·</span>
-              <span>{totalTemplateSections} sections</span>
+              <span>{totalChapterSections} chapter sections</span>
+              <span aria-hidden="true">·</span>
+              <span>{totalTemplateEntries} outline entries</span>
             </div>
             <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-fg">
-              College project report (110-section template)
+              College project report
             </h2>
             <p className="max-w-[720px] text-sm leading-relaxed text-muted">
-              Structured academic project documentation with front matter, eleven technical chapters,
-              IEEE-formatted references, and appendices. Designed for multi-stage synthesis from project
-              specifications and formatted for A4 academic binding.
+              Structured academic project documentation spanning {chapterBreakdown.length} technical chapters
+              ({totalChapterSections} chapter sections); the {totalTemplateEntries} outline entries also
+              include front matter, references, and appendices. Designed for multi-stage synthesis and A4 academic binding.
             </p>
           </div>
 
-          {samplePdfAvailable && (
-            <a
-              href="/examples/college-sample.pdf"
-              download="college-sample.pdf"
-              className="inline-flex h-[42px] shrink-0 items-center justify-center gap-2 rounded-lg border border-line bg-card px-4 text-sm font-medium text-fg shadow-sm transition hover:border-line-strong hover:bg-surface-hover"
-            >
-              <Download className="h-4 w-4 text-accent" aria-hidden="true" />
-              <span>Download sample PDF</span>
-            </a>
-          )}
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {canUseCollege && (
+              <button
+                type="button"
+                onClick={useCollegeFormat}
+                className="inline-flex h-[42px] shrink-0 items-center justify-center gap-2 rounded-lg bg-accent px-4 text-sm font-medium text-white shadow-sm transition hover:opacity-90"
+              >
+                <span>Start a college report</span>
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
+            {samplePdfAvailable && (
+              <a
+                href="/examples/college-sample.pdf"
+                download="college-sample.pdf"
+                className="inline-flex h-[42px] shrink-0 items-center justify-center gap-2 rounded-lg border border-line bg-card px-4 text-sm font-medium text-fg shadow-sm transition hover:border-line-strong hover:bg-surface-hover"
+              >
+                <Download className="h-4 w-4 text-accent" aria-hidden="true" />
+                <span>Download sample PDF</span>
+              </a>
+            )}
+          </div>
         </div>
 
         {/* Generic sample excerpt */}
@@ -401,7 +419,7 @@ export default function Examples() {
         <div className="flex items-start gap-2.5 rounded-xl border border-line bg-bg/70 px-3.5 py-3 text-xs leading-relaxed text-muted">
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
           <p>
-            This mode is not available on the public demo because it uses a large share of the daily AI quota. It runs on a local installation.
+            Available on the public demo. A full report uses a large share of the shared daily AI quota and can take a while, so please start early and be patient.
           </p>
         </div>
       </section>

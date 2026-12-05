@@ -5615,7 +5615,7 @@ Numbered deployment steps:
                 self.assertEqual(evil_res.status_code, 403)
 
     def test_examples_page_college_sample_card_contract(self):
-        """Verify Examples.tsx renders static 110-section college sample card reading from COLLEGE_OUTLINE_TEMPLATE, checks PDF availability cleanly, and stays CSP-compliant."""
+        """Verify Examples.tsx renders dynamic college sample card reading counts from COLLEGE_OUTLINE_TEMPLATE, checks PDF availability cleanly, and stays CSP-compliant."""
         from pathlib import Path
         import re
 
@@ -5623,10 +5623,20 @@ Numbered deployment steps:
         examples_tsx = (root / "src" / "pages" / "Examples.tsx").read_text(encoding="utf-8")
         college_ts = (root / "src" / "lib" / "collegeTemplate.ts").read_text(encoding="utf-8")
 
-        self.assertIn("College project report (110-section template)", examples_tsx)
+        self.assertIn("College project report", examples_tsx)
+        self.assertNotIn("110-section", examples_tsx)
         self.assertIn("extractCollegeChapters(COLLEGE_OUTLINE_TEMPLATE)", examples_tsx)
         self.assertIn("COLLEGE_OUTLINE_TEMPLATE.length", examples_tsx)
-        self.assertIn("This mode is not available on the public demo because it uses a large share of the daily AI quota. It runs on a local installation.", examples_tsx)
+        self.assertIn("ch.sectionCount", examples_tsx)
+        self.assertIn("front matter, references, and appendices", examples_tsx)
+        self.assertIn(
+            "Available on the public demo. A full report uses a large share of the shared daily AI quota and can take a while, so please start early and be patient.",
+            examples_tsx,
+        )
+        self.assertNotIn("not available on the public demo", examples_tsx)
+        self.assertIn("canUseCollege", examples_tsx)
+        self.assertIn("useCollegeFormat", examples_tsx)
+        self.assertIn("Start a college report", examples_tsx)
         self.assertIn("/examples/college-sample.pdf", examples_tsx)
         self.assertIn('contentType.includes("application/pdf")', examples_tsx)
         self.assertIn("Download sample PDF", examples_tsx)
