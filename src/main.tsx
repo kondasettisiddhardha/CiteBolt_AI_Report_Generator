@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { Toaster } from "sonner";
+import { Analytics } from "@vercel/analytics/react";
 import "./index.css";
 import App from "./App";
 import ErrorBoundary from "./components/ErrorBoundary";
@@ -14,6 +15,7 @@ createRoot(document.getElementById("root")!).render(
     <ErrorBoundary>
       <App />
       <Toaster position="bottom-right" richColors closeButton />
+      <Analytics />
     </ErrorBoundary>
   </StrictMode>,
 );
