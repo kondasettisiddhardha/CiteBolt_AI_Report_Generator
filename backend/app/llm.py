@@ -4,11 +4,14 @@ All three agents use the same model, so it lives in one place. The model name an
 API key come from the environment (GROQ_MODEL, GROQ_API_KEY, GROQ_FALLBACK_MODELS).
 """
 
+import logging
 import re
 import time
 from typing import Any
 
 from app.config import GROQ_API_KEY, GROQ_FALLBACK_MODELS, GROQ_MODEL, MODEL_PRICING
+
+logger = logging.getLogger(__name__)
 
 
 class DailyTokenLimitError(Exception):
@@ -205,8 +208,9 @@ def generate_text(
 
             # Fast-abort ONLY on real HTTP 401 status or Groq/OpenAI AuthenticationError (never on 429 or message digits)
             if not is_rate_limit and (status_code == 401 or _has_sdk_exception(exc, "AuthenticationError")):
+                logger.warning("LLM authentication failed (HTTP 401, model=%s, exc=%s)", chosen_model, type(exc).__name__)
                 raise AuthenticationError(
-                    f"Invalid Groq API key (HTTP 401). Please check GROQ_API_KEY in backend/.env: {err_str}"
+                    "Invalid Groq API key (HTTP 401). Please check server API key configuration. [ERR_LLM_AUTH]"
                 ) from exc
 
             # Check for non-existent or inaccessible model (404)
@@ -215,8 +219,9 @@ def generate_text(
                 or _has_sdk_exception(exc, "NotFoundError")
                 or "does not exist" in err_lower
             ):
+                logger.warning("LLM model unavailable (%s, exc=%s)", chosen_model, type(exc).__name__)
                 raise ModelNotFoundError(
-                    message=f"Model {chosen_model} not found or no access: {err_str}",
+                    message=f"Model {chosen_model} is unavailable [ERR_LLM_MODEL]",
                     model=chosen_model,
                 ) from exc
 
@@ -226,8 +231,9 @@ def generate_text(
                 match = re.search(r"try again in ([0-9a-zA-Z.]+)", err_str, re.IGNORECASE)
                 wait_str = match.group(1) if match else None
                 # Do NOT retry in a loop for this model - exit immediately so caller can switch models or pause!
+                logger.warning("Daily token limit reached for model %s", chosen_model)
                 raise DailyTokenLimitError(
-                    message=f"Daily token limit reached for model {chosen_model}: {err_str}",
+                    message=f"Daily token limit reached for model {chosen_model} [ERR_RATE_LIMIT]",
                     model=chosen_model,
                     retry_after=wait_str,
                 ) from exc

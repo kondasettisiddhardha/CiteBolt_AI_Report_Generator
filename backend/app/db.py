@@ -78,6 +78,14 @@ def init_db() -> None:
             connection.execute(text("ALTER TABLE runs ADD COLUMN front_matter_json TEXT"))
         logger.info("Added runs.front_matter_json column")
 
+    settings_columns = {column["name"] for column in inspect(engine).get_columns("user_settings")}
+    if "notify_on_complete" not in settings_columns:
+        with engine.begin() as connection:
+            connection.execute(
+                text("ALTER TABLE user_settings ADD COLUMN notify_on_complete BOOLEAN DEFAULT FALSE")
+            )
+        logger.info("Added user_settings.notify_on_complete column")
+
     logger.info("Database ready at %s", ENGINE_URL.split("@")[-1])
 
 

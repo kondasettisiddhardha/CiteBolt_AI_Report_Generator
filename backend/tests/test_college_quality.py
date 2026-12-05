@@ -2510,14 +2510,14 @@ Numbered deployment steps:
         """Test that _run_payload recovers completed_sections, total_sections, current_section_title, and elapsed_seconds."""
         from app.main import _run_payload
         from app.models import Run
-        from datetime import datetime, timedelta
+        from datetime import datetime, timedelta, timezone
 
         dummy_outline = [
             {"title": "Section 1", "completed": True, "content": "Done content"},
             {"title": "Section 2", "completed": True, "content": "Done content 2"},
             {"title": "Section 3", "completed": False, "content": ""},
         ]
-        created = datetime.utcnow() - timedelta(seconds=120)
+        created = datetime.now(timezone.utc) - timedelta(seconds=120)
         run = Run(
             id="testrun123",
             topic="Test Topic",
@@ -3352,7 +3352,7 @@ Numbered deployment steps:
         """Completion email is sent once per run only when notify_on_complete is True; SMTP failures do not fail the run."""
         from sqlalchemy import create_engine
         from sqlalchemy.orm import sessionmaker
-        from app.models import Base, User, UserSettings, Run
+        from app.models import Base, Run, User, UserSettings, Run
         from app import main as app_main
 
         engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
@@ -3776,6 +3776,1252 @@ Numbered deployment steps:
         # 6. Banned promotional/absolutist terms dropped everywhere
         for banned in ["drastically", "guarantees", "fully autonomous", "ensuring reliable"]:
             self.assertNotIn(banned, report.lower())
+
+    def test_deploy_config_jwt_secret_cookies_cors_db_and_email_providers(self):
+        """Deployment readiness: JWT_SECRET refusal, DB URL Postgres/SQLite handling, cookie/CORS config, and Brevo/Resend/SMTP email."""
+        import importlib
+        import httpx
+        from types import SimpleNamespace
+        from app import config as app_config
+        from app import db as app_db
+        from app import emailer as app_emailer
+
+        # 1. validate_jwt_secret refuses empty / default values and allows strong secrets
+        for bad_secret in ("", "   ", None, "dev-insecure-secret-change-me"):
+            with self.assertRaises(RuntimeError):
+                app_config.validate_jwt_secret(bad_secret)
+        self.assertEqual(app_config.validate_jwt_secret("super-strong-prod-secret"), "super-strong-prod-secret")
+
+        # Verify module import refuses to start with empty or dev-default JWT_SECRET (without reading backend/.env)
+        with patch("dotenv.load_dotenv"), patch.dict(os.environ, {"JWT_SECRET": "dev-insecure-secret-change-me"}, clear=False):
+            with self.assertRaises(RuntimeError):
+                importlib.reload(app_config)
+        with patch("dotenv.load_dotenv"), patch.dict(os.environ, {"JWT_SECRET": ""}, clear=False):
+            with self.assertRaises(RuntimeError):
+                importlib.reload(app_config)
+        importlib.reload(app_config)
+
+        # 2. DATABASE_URL normalization for Postgres (psycopg) and local SQLite fallback
+        with patch.object(app_db, "DATABASE_URL", "postgres://u:p@db.example.com:5432/citebolt"):
+            self.assertEqual(app_db._build_url(), "postgresql+psycopg://u:p@db.example.com:5432/citebolt")
+        with patch.object(app_db, "DATABASE_URL", "postgresql://u:p@db.example.com:5432/citebolt"):
+            self.assertEqual(app_db._build_url(), "postgresql+psycopg://u:p@db.example.com:5432/citebolt")
+        with patch.object(app_db, "DATABASE_URL", ""):
+            self.assertTrue(app_db._build_url().startswith("sqlite:///"))
+
+        # 3. Cross-site vs local cookie resolution
+        self.assertEqual(app_config.resolve_cookie_settings(None, None, "http://localhost:5173"), ("lax", False))
+        self.assertEqual(app_config.resolve_cookie_settings("none", "true", "https://app.example.com"), ("none", True))
+        self.assertEqual(app_config.resolve_cookie_settings("none", None, "https://app.example.com"), ("none", True))
+
+        # 4. Email provider selection (brevo, resend, smtp) for OTP & report-ready emails without logging keys
+        fake_ok_resp = MagicMock()
+        fake_ok_resp.raise_for_status.return_value = None
+
+        with patch.object(app_emailer, "EMAIL_PROVIDER", "brevo"), patch.object(
+            app_emailer, "BREVO_API_KEY", "xkeysib-secret-never-log"
+        ), patch.object(app_emailer, "FROM_EMAIL", "CiteBolt <noreply@citebolt.example>"), patch(
+            "app.emailer.httpx.post", return_value=fake_ok_resp
+        ) as mock_post:
+            self.assertEqual(app_emailer.provider_name(), "brevo")
+            self.assertTrue(app_emailer.send_otp_code("user@example.com", "654321"))
+            self.assertTrue(app_emailer.send_report_ready_email("user@example.com", "My Report", "run123"))
+            self.assertEqual(mock_post.call_count, 2)
+            self.assertEqual(mock_post.call_args_list[0][0][0], "https://api.brevo.com/v3/smtp/email")
+
+            # Verify HTTP failure never logs the API key
+            err_req = httpx.Request("POST", "https://api.brevo.com/v3/smtp/email")
+            err_resp = httpx.Response(401, request=err_req)
+            mock_post.side_effect = httpx.HTTPStatusError("unauthorized", request=err_req, response=err_resp)
+            with self.assertLogs(app_emailer.logger.name, level="WARNING") as cm:
+                self.assertFalse(app_emailer.send_otp_code("user@example.com", "654321"))
+            self.assertNotIn("xkeysib-secret-never-log", "\n".join(cm.output))
+
+        with patch.object(app_emailer, "EMAIL_PROVIDER", "resend"), patch.object(
+            app_emailer, "RESEND_API_KEY", "re-secret-never-log"
+        ), patch("app.emailer.httpx.post", return_value=fake_ok_resp) as mock_post:
+            self.assertEqual(app_emailer.provider_name(), "resend")
+            self.assertTrue(app_emailer.send_report_ready_email("user@example.com", "My Report", "run456"))
+            self.assertEqual(mock_post.call_args[0][0], "https://api.resend.com/emails")
+
+        with patch.object(app_emailer, "EMAIL_PROVIDER", "smtp"), patch.object(
+            app_emailer, "SMTP_HOST", "smtp.example.com"
+        ), patch.object(app_emailer, "SMTP_USER", "user"), patch.object(
+            app_emailer, "SMTP_PASS", "pass"
+        ), patch("app.emailer.smtplib.SMTP") as mock_smtp:
+            self.assertEqual(app_emailer.provider_name(), "smtp")
+            self.assertTrue(app_emailer.send_otp_code("user@example.com", "112233"))
+            self.assertTrue(mock_smtp.return_value.__enter__.return_value.send_message.called)
+
+    def test_enable_citebolt_preset_flag_and_production_docs_disabled(self):
+        """Item 1 & Item 6: ENABLE_CITEBOLT_PRESET defaults off in production, /api/config exposes it, backend disables preset, and /docs|/redoc|/openapi.json are disabled when ENV=production."""
+        import importlib
+        from app import config as app_config
+        from app import main as app_main
+        from app.agents.section_engine import is_citebolt_project, filter_grounded_college_section
+
+        try:
+            # 1. Production ENV disables ENABLE_CITEBOLT_PRESET by default and disables OpenAPI docs routes
+            with patch("dotenv.load_dotenv"), patch("app.db.init_db"), patch.dict(
+                os.environ,
+                {"ENV": "production", "JWT_SECRET": "test-prod-secret-value"},
+                clear=False,
+            ):
+                os.environ.pop("ENABLE_CITEBOLT_PRESET", None)
+                importlib.reload(app_config)
+                importlib.reload(app_main)
+                self.assertTrue(app_config.IS_PRODUCTION)
+                self.assertFalse(app_config.ENABLE_CITEBOLT_PRESET)
+
+                cfg = app_main.public_config()
+                self.assertFalse(cfg["enable_citebolt_preset"])
+                self.assertIsNone(app_main.app.docs_url)
+                self.assertIsNone(app_main.app.redoc_url)
+                self.assertIsNone(app_main.app.openapi_url)
+                prod_paths = {getattr(r, "path", None) for r in app_main.app.routes}
+                for docs_path in ("/docs", "/redoc", "/openapi.json"):
+                    self.assertNotIn(docs_path, prod_paths)
+
+                # Backend preset path must return False even with useCiteboltPreset=True or 'CiteBolt' topic
+                self.assertFalse(
+                    is_citebolt_project("CiteBolt Project", {"useCiteboltPreset": True}, "6 tables 25 endpoints")
+                )
+                sec_810 = filter_grounded_college_section(
+                    "8.10 Testing Summary",
+                    "This chapter summarized automated tests.",
+                    "",
+                    topic="CiteBolt Project",
+                    front_matter={"useCiteboltPreset": True},
+                )
+                self.assertIn("[Add your ", sec_810)
+
+            # 2. Local/development defaults enable preset and Swagger/OpenAPI docs
+            with patch("dotenv.load_dotenv"), patch("app.db.init_db"), patch.dict(
+                os.environ,
+                {"ENV": "development", "JWT_SECRET": "test-dev-secret-value"},
+                clear=False,
+            ):
+                os.environ.pop("ENABLE_CITEBOLT_PRESET", None)
+                importlib.reload(app_config)
+                importlib.reload(app_main)
+                self.assertFalse(app_config.IS_PRODUCTION)
+                self.assertTrue(app_config.ENABLE_CITEBOLT_PRESET)
+
+                dev_cfg = app_main.public_config()
+                self.assertTrue(dev_cfg["enable_citebolt_preset"])
+                self.assertEqual(app_main.app.docs_url, "/docs")
+                self.assertEqual(app_main.app.redoc_url, "/redoc")
+                self.assertEqual(app_main.app.openapi_url, "/openapi.json")
+                dev_paths = {getattr(r, "path", None) for r in app_main.app.routes}
+                for docs_path in ("/docs", "/redoc", "/openapi.json"):
+                    self.assertIn(docs_path, dev_paths)
+        finally:
+            with patch("app.db.init_db"):
+                importlib.reload(app_config)
+                importlib.reload(app_main)
+
+    def test_verified_test_count_fallback_and_notify_default_false(self):
+        """Item 2 & Item 3: get_verified_test_count falls back to VERIFIED_TEST_COUNT and Chapter 8 renders when tests/ is absent; UserSettings.notify_on_complete defaults False."""
+        from pathlib import Path
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app.models import Base, Run, User, UserSettings, Run
+        from app import main as app_main
+        from app.agents.section_engine import (
+            VERIFIED_TEST_COUNT,
+            get_verified_test_count,
+            filter_grounded_college_section,
+        )
+
+        # Item 2: Simulate deployed image where backend/tests is absent
+        with patch.object(Path, "exists", return_value=False):
+            fallback_cnt = get_verified_test_count()
+            self.assertEqual(fallback_cnt, VERIFIED_TEST_COUNT)
+            self.assertGreaterEqual(fallback_cnt, 100)
+
+            fm = {
+                "projectTitle": "CiteBolt",
+                "useCiteboltPreset": True,
+                "tests": "Automated pytest unit tests",
+            }
+            sec_85 = filter_grounded_college_section(
+                "8.5 Test Cases",
+                "Automated pytest unit tests validate system modules.",
+                "Project: CiteBolt\nTests: automated pytest unit tests",
+                topic="CiteBolt",
+                front_matter=fm,
+            )
+            sec_810 = filter_grounded_college_section(
+                "8.10 Testing Summary",
+                "This chapter summarized automated testing.",
+                "Project: CiteBolt\nTests: automated pytest unit tests",
+                topic="CiteBolt",
+                front_matter=fm,
+            )
+            self.assertIn(str(VERIFIED_TEST_COUNT), sec_85)
+            self.assertIn(str(VERIFIED_TEST_COUNT), sec_810)
+
+        # Item 3: notify_on_complete defaults to False in UserSettings and when settings row is absent
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        with TestSession() as db:
+            new_user = User(id="u_default_off", email="defaultoff@example.com")
+            run_new = Run(
+                id="run_default_off",
+                user_id="u_default_off",
+                topic="Default Notify Off",
+                report_type="auto",
+                status="completed",
+            )
+            db.add_all([new_user, run_new])
+            db.commit()
+
+            # No UserSettings row yet -> must not notify
+            with patch("app.main.send_report_ready_email") as mock_send:
+                sent = app_main.maybe_send_run_complete_email(db, run_new, prev_status="running")
+                self.assertFalse(sent)
+                mock_send.assert_not_called()
+
+            # Creating UserSettings via GET /api/settings defaults notify_on_complete=False
+            got = app_main.get_settings(user=new_user, db=db)
+            self.assertFalse(got["notify_on_complete"])
+            row = db.get(UserSettings, "u_default_off")
+            self.assertIsNotNone(row)
+            self.assertFalse(row.notify_on_complete)
+
+    def test_production_safe_errors_and_privacy_logging(self):
+        """Item 4 & Item 5: Errors expose only short safe messages + error codes; INFO logs omit report sentences/topics/emails/OTPs; emails masked; OTP dev fallback off in prod."""
+        import logging
+        import httpx
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from fastapi import HTTPException
+        from app import config as app_config
+        from app import emailer as app_emailer
+        from app import main as app_main
+        from app.llm import AuthenticationError, generate_text
+        from app.errors import format_safe_error, sanitize_error_text
+        from app.models import Base, Run, User
+        from app.agents.section_engine import filter_grounded_college_section
+
+        # 1. Provider exception details (org id, API key, traceback) must NEVER leak in raised errors or run.error_message
+        req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        resp_401 = httpx.Response(401, request=req)
+        import groq
+
+        raw_leak = "Invalid key gsk_secret_token_xyz for org_abc123 Trace line\nTraceback (most recent call last):"
+        with patch("app.llm.get_llm") as mock_get_llm:
+            mock_llm = MagicMock()
+            mock_llm.invoke.side_effect = groq.AuthenticationError(
+                raw_leak, response=resp_401, body={"error": {"message": raw_leak}}
+            )
+            mock_get_llm.return_value = mock_llm
+            with self.assertRaises(AuthenticationError) as ctx:
+                generate_text("secret test prompt")
+            err_msg = str(ctx.exception)
+            self.assertIn("[ERR_LLM_AUTH]", err_msg)
+            self.assertNotIn("gsk_secret_token_xyz", err_msg)
+            self.assertNotIn("org_abc123", err_msg)
+            self.assertNotIn("Traceback", err_msg)
+
+        code, safe = format_safe_error(RuntimeError("boom gsk_secret org_999\nTraceback..."))
+        self.assertEqual(code, "ERR_RUN_FAILED")
+        self.assertIn("[ERR_RUN_FAILED]", safe)
+        self.assertNotIn("gsk_secret", safe)
+        self.assertNotIn("org_999", safe)
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        with TestSession() as db:
+            db.add(User(id="u_err", email="erruser@example.com"))
+            db.add(Run(id="run_err_1", user_id="u_err", topic="Secret Topic", report_type="auto", status="running"))
+            db.commit()
+
+        with patch("app.db.SessionLocal", TestSession):
+            app_main._run_finalise(
+                "run_err_1",
+                {
+                    "errors": [
+                        {"node": "writing", "error": "Groq error org_abc123 gsk_supersecret Trace\nline2"}
+                    ]
+                },
+                cancelled=False,
+            )
+
+        with TestSession() as db:
+            saved_run = db.get(Run, "run_err_1")
+            self.assertEqual(saved_run.status, "failed")
+            self.assertNotIn("org_abc123", saved_run.error_message)
+            self.assertNotIn("gsk_supersecret", saved_run.error_message)
+            self.assertIn("[ERR_RUN_FAILED]", saved_run.error_message)
+            payload = app_main._run_payload(saved_run)
+            self.assertEqual(payload["error_message"], saved_run.error_message)
+            self.assertEqual(sanitize_error_text(payload["error_message"]), saved_run.error_message)
+
+        # 2. Grounding-filter drop lines must NOT emit at INFO (moved to DEBUG)
+        with self.assertNoLogs("citebolt.section_engine", level="INFO"):
+            filter_grounded_college_section(
+                "6.1 Introduction",
+                "This pipeline reduces human error via phishing defense.",
+                "Project: DemoApp",
+                topic="DemoApp",
+                front_matter={"useCiteboltPreset": False},
+            )
+
+        # 3. Email masking & OTP code never logged (both dev mode and production)
+        self.assertEqual(app_emailer.mask_email("alice@gmail.com"), "a***@gmail.com")
+        self.assertEqual(app_emailer.mask_email("x@domain.org"), "x***@domain.org")
+
+        with patch.object(app_emailer, "EMAIL_PROVIDER", "console"), patch.object(
+            app_emailer, "RESEND_API_KEY", ""
+        ), patch.object(app_emailer, "BREVO_API_KEY", ""), patch.object(
+            app_emailer, "SMTP_HOST", ""
+        ):
+            with patch.object(app_config, "IS_PRODUCTION", False):
+                with self.assertLogs(app_emailer.logger.name, level="INFO") as dev_logs:
+                    delivered_dev = app_emailer.send_otp_code("alice@gmail.com", "987654")
+                self.assertFalse(delivered_dev)
+                joined_dev = "\n".join(dev_logs.output)
+                self.assertIn("a***@gmail.com", joined_dev)
+                self.assertNotIn("alice@gmail.com", joined_dev)
+                self.assertNotIn("987654", joined_dev)
+
+            with patch.object(app_config, "IS_PRODUCTION", True):
+                with self.assertLogs(app_emailer.logger.name, level="WARNING") as prod_logs:
+                    delivered_prod = app_emailer.send_otp_code("alice@gmail.com", "987654")
+                self.assertFalse(delivered_prod)
+                joined_prod = "\n".join(prod_logs.output)
+                self.assertIn("a***@gmail.com", joined_prod)
+                self.assertNotIn("alice@gmail.com", joined_prod)
+                self.assertNotIn("987654", joined_prod)
+
+        # 4. In production, failed OTP delivery fails with 503 instead of dev console fallback
+        from types import SimpleNamespace
+        fake_req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={})
+        with TestSession() as db, patch.object(app_main, "IS_PRODUCTION", True), patch.object(
+            app_main, "send_otp_code", return_value=False
+        ):
+            with self.assertRaises(HTTPException) as otp_exc:
+                app_main.request_otp({"email": "alice@gmail.com"}, request=fake_req, db=db)
+            self.assertEqual(otp_exc.exception.status_code, 503)
+            self.assertNotIn("console", otp_exc.exception.detail.lower())
+
+    def test_abuse_and_cost_guardrails(self):
+        """Item 7: DAILY_RUN_LIMIT defaults 3; max 1 active run/user; global concurrent cap returns 503; public users capped from long/college template unless privileged or enabled."""
+        import importlib
+        from fastapi import HTTPException
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app import config as app_config
+        from app import main as app_main
+        from app import runtime as app_runtime
+        from app.models import Base, Run, User
+
+        try:
+            with patch("dotenv.load_dotenv"), patch.dict(os.environ, {"JWT_SECRET": "test-guardrail-secret"}, clear=False):
+                os.environ.pop("DAILY_RUN_LIMIT", None)
+                os.environ.pop("MAX_CONCURRENT_RUNS", None)
+                importlib.reload(app_config)
+                self.assertEqual(app_config.DAILY_RUN_LIMIT, 3)
+                self.assertEqual(app_config.MAX_CONCURRENT_RUNS, 1)
+        finally:
+            importlib.reload(app_config)
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+        with TestSession() as db:
+            pub_user = User(id="u_pub", email="public@example.com")
+            priv_user = User(id="u_priv", email="admin@example.com")
+            other_user = User(id="u_other", email="other@example.com")
+            db.add_all([pub_user, priv_user, other_user])
+            db.commit()
+
+            with patch.dict(app_runtime.ACTIVE, {}, clear=True), patch.object(
+                app_main, "DAILY_RUN_LIMIT", 3
+            ), patch.object(
+                app_main, "ENABLE_COLLEGE_TEMPLATE", False
+            ), patch.object(app_main, "ALLOW_PUBLIC_LONG_REPORTS", False), patch.object(
+                app_config, "PRIVILEGED_EMAILS", {"admin@example.com"}
+            ), patch.object(app_main, "MAX_CONCURRENT_RUNS", 2), patch.object(
+                app_main, "MAX_ACTIVE_RUNS_PER_USER", 1
+            ), patch.object(app_main, "start_run") as mock_start:
+
+                # 1. Public user submitting 110-section college template is rejected (403)
+                college_outline = [{"level": 1, "title": f"Section {i}"} for i in range(110)]
+                with self.assertRaises(HTTPException) as exc_col:
+                    app_main.start_research(
+                        {"topic": "Public College Attempt", "template_outline": college_outline},
+                        user=pub_user,
+                        db=db,
+                    )
+                self.assertEqual(exc_col.exception.status_code, 403)
+
+                # 2. Public user requesting length='long' gets capped to 'standard' (4000 words)
+                res_pub = app_main.start_research(
+                    {"topic": "Public Standard Cap", "length": "long", "targetWords": 8500},
+                    user=pub_user,
+                    db=db,
+                )
+                run_pub = db.get(Run, res_pub["run_id"])
+                self.assertEqual(run_pub.length, "standard")
+                self.assertEqual(run_pub.target_words, 4000)
+
+                # 3. Same user cannot start a 2nd concurrent active run (429)
+                with self.assertRaises(HTTPException) as exc_active:
+                    app_main.start_research(
+                        {"topic": "Second Active Run"},
+                        user=pub_user,
+                        db=db,
+                    )
+                self.assertEqual(exc_active.exception.status_code, 429)
+
+                # 4. Privileged user CAN start long + college template
+                res_priv = app_main.start_research(
+                    {
+                        "topic": "Privileged College Run",
+                        "length": "long",
+                        "targetWords": 8500,
+                        "template_outline": college_outline,
+                    },
+                    user=priv_user,
+                    db=db,
+                )
+                run_priv = db.get(Run, res_priv["run_id"])
+                self.assertEqual(run_priv.length, "long")
+                self.assertEqual(run_priv.target_words, 8500)
+
+                # 5. Global concurrent cap (=2 active runs) rejects 3rd user with 503 busy message
+                with self.assertRaises(HTTPException) as exc_busy:
+                    app_main.start_research(
+                        {"topic": "Busy Cap Trigger"},
+                        user=other_user,
+                        db=db,
+                    )
+                self.assertEqual(exc_busy.exception.status_code, 503)
+                self.assertIn("busy", exc_busy.exception.detail.lower())
+
+                # 6. Once active run finishes and daily limit (3) is reached for pub_user -> 429 daily limit
+                app_runtime.ACTIVE[res_pub["run_id"]].done = True
+                app_main.start_research({"topic": "Pub Run 2"}, user=pub_user, db=db)
+                for r in app_runtime.ACTIVE.values():
+                    r.done = True
+                app_main.start_research({"topic": "Pub Run 3"}, user=pub_user, db=db)
+                for r in app_runtime.ACTIVE.values():
+                    r.done = True
+                with self.assertRaises(HTTPException) as exc_daily:
+                    app_main.start_research({"topic": "Pub Run 4"}, user=pub_user, db=db)
+                self.assertEqual(exc_daily.exception.status_code, 429)
+                self.assertIn("limit", exc_daily.exception.detail.lower())
+                self.assertTrue(mock_start.called)
+
+    def test_progress_counter_clamped_and_utc_timestamps(self):
+        """Item 8 & Item 10: Progress counter clamps completed <= total in section_engine and _run_payload; UTC datetimes are timezone-aware."""
+        from datetime import datetime, timezone
+        from app.main import _run_payload
+        from app.models import Run
+
+        # 1. Section progress events never exceed total_sections (even when outline already has completed=True items on resume)
+        pre_done_outline = [
+            {"level": 1, "title": "Chapter 1 Introduction", "completed": True, "content": "# Chapter 1 Introduction"},
+            {"level": 2, "title": "1.1 Overview", "completed": False, "content": ""},
+            {"level": 1, "title": "References", "completed": False, "content": ""},
+        ]
+        events: list[dict] = []
+        with patch("app.agents.section_engine.generate_text", return_value=("### 1.1 Overview\n\nOverview text here.", {"input_tokens": 10, "output_tokens": 10})), patch(
+            "app.agents.section_engine._collect_sources", return_value=[]
+        ):
+            res = section_engine.run_section_pipeline(
+                {
+                    "topic": "Clamp Progress Test",
+                    "context": "FastAPI backend",
+                    "report_type": "template",
+                    "outline": pre_done_outline,
+                    "front_matter": {"projectTitle": "Clamp Test", "useCiteboltPreset": False},
+                },
+                events.append,
+                lambda: False,
+            )
+            self.assertNotEqual(res.get("status"), "failed")
+            self.assertIn("1.1 Overview", res.get("report", ""))
+
+        prog_events = [e for e in events if e.get("type") == "section_progress"]
+        self.assertTrue(prog_events)
+        for ev in prog_events:
+            self.assertLessEqual(ev["section_index"], ev["total_sections"])
+            self.assertEqual(ev["total_sections"], 3)
+
+        # 2. _run_payload clamps completed_sections <= total_sections
+        over_done_outline = [
+            {"title": "S1", "completed": True},
+            {"title": "S2", "completed": True},
+        ]
+        run = Run(
+            id="run_clamp",
+            topic="Clamp",
+            status="running",
+            outline_json=json.dumps(over_done_outline),
+            created_at=datetime.now(timezone.utc),
+        )
+        payload = _run_payload(run)
+        self.assertEqual(payload["total_sections"], 2)
+        self.assertLessEqual(payload["completed_sections"], payload["total_sections"])
+
+        # 3. finalise_run_from_sections sets timezone-aware completed_at
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app.models import Base
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        with TestSession() as db:
+            db.add(
+                Run(
+                    id="run_utc_test",
+                    topic="UTC Test",
+                    status="running",
+                    outline_json=json.dumps(
+                        [{"title": "1.1 Overview", "completed": True, "content": "### 1.1 Overview\n\nOverview text."}]
+                    ),
+                )
+            )
+            db.commit()
+            res_fin = section_engine.finalise_run_from_sections("run_utc_test", session=db)
+            self.assertEqual(res_fin["status"], "completed")
+            updated = db.get(Run, "run_utc_test")
+            self.assertIsNotNone(updated.completed_at)
+
+    def test_security_idor_and_auth_boundaries(self):
+        """Security Items 1 & 2: User B receives 404 across all of User A's runs, templates, and unowned runs; non-public API routes require get_current_user."""
+        from fastapi import HTTPException
+        from fastapi.routing import APIRoute
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app import main as app_main
+        from app.models import Base, Run, Template, User, UserSettings
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+        with TestSession() as db:
+            user_a = User(id="user_a_idor", email="a@example.com")
+            user_b = User(id="user_b_idor", email="b@example.com")
+            run_a = Run(
+                id="run_a_1",
+                user_id="user_a_idor",
+                topic="A Secret Topic",
+                report_type="auto",
+                status="completed",
+                report_markdown="# A\n\nBody.",
+            )
+            run_unowned = Run(
+                id="run_orphan_1",
+                user_id=None,
+                topic="Orphan Topic",
+                report_type="auto",
+                status="completed",
+            )
+            tmpl_a = Template(
+                id="tmpl_a_1",
+                user_id="user_a_idor",
+                name="A Template",
+                outline_json=json.dumps([{"level": 1, "title": "Intro"}]),
+            )
+            db.add_all([user_a, user_b, run_a, run_unowned, tmpl_a])
+            db.commit()
+
+            # 1. User B must get 404 on every run route for User A's run & orphan run
+            for call in (
+                lambda: app_main.get_run("run_a_1", user=user_b, db=db),
+                lambda: app_main.rename_run("run_a_1", {"topic": "Hijack"}, user=user_b, db=db),
+                lambda: app_main.delete_run("run_a_1", user=user_b, db=db),
+                lambda: app_main.cancel("run_a_1", user=user_b, db=db),
+                lambda: app_main.resume_run("run_a_1", user=user_b, db=db),
+                lambda: app_main.finalise_run_endpoint("run_a_1", user=user_b, db=db),
+                lambda: app_main.retry_run("run_a_1", user=user_b, db=db),
+                lambda: app_main.stream_run("run_a_1", user=user_b, db=db),
+                lambda: app_main.export_run("run_a_1", format="md", user=user_b, db=db),
+                lambda: app_main.get_run("run_orphan_1", user=user_b, db=db),
+                lambda: app_main.delete_template("tmpl_a_1", user=user_b, db=db),
+            ):
+                with self.assertRaises(HTTPException) as exc:
+                    call()
+                self.assertEqual(exc.exception.status_code, 404)
+
+            # 2. List endpoints & settings are strictly scoped per user
+            self.assertEqual(app_main.list_runs(limit=20, q=None, user=user_b, db=db), [])
+            self.assertEqual(app_main.list_templates(user=user_b, db=db), [])
+            app_main.update_settings({"theme": "light"}, user=user_a, db=db)
+            settings_b = app_main.get_settings(user=user_b, db=db)
+            self.assertEqual(settings_b["theme"], "system")
+
+            # 3. Verify all /api/* routes except public routes require get_current_user (or raise 401 when unauthenticated)
+            allowed_unauth = {
+                "/api/health",
+                "/api/auth/request-otp",
+                "/api/auth/verify-otp",
+                "/api/auth/logout",
+                "/api/auth/me",
+                "/api/contact",
+                "/api/config",
+            }
+            for route in app_main.app.routes:
+                if isinstance(route, APIRoute) and route.path.startswith("/api/"):
+                    dep_calls = {dep.call for dep in route.dependant.dependencies}
+                    if route.path not in allowed_unauth:
+                        self.assertIn(
+                            app_main.get_current_user,
+                            dep_calls,
+                            f"Route {route.path} missing get_current_user dependency",
+                        )
+            with self.assertRaises(HTTPException) as me_exc:
+                app_main.me(user=None, db=db)
+            self.assertEqual(me_exc.exception.status_code, 401)
+
+    def test_security_otp_csrf_cors_and_headers(self):
+        """Security Items 3, 4, 5, 9: OTP per-IP/per-email limits + single use + purge, CSRF header/origin checks, strict CORS, and security headers."""
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from fastapi import HTTPException, Response
+        from sqlalchemy import create_engine, select
+        from sqlalchemy.orm import sessionmaker
+        from starlette.requests import Request as StarletteRequest
+        from app import main as app_main
+        from app.models import Base, OtpCode
+        from app.security import hash_otp, verify_otp
+
+        def _step_coro(coro):
+            try:
+                coro.send(None)
+            except StopIteration as stop:
+                return stop.value
+            finally:
+                coro.close()
+            raise AssertionError("Coroutine suspended unexpectedly")
+
+        # 1. Verify CORS allowlist never contains wildcard '*'
+        self.assertNotIn("*", app_main._cors_origins)
+        self.assertTrue(len(app_main._cors_origins) >= 1)
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+        with TestSession() as db:
+            # 2. OTP purge & strict single-use + no '123456' bypass
+            expired = OtpCode(
+                email="expired@example.com",
+                code_hash=hash_otp("999999"),
+                expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+            )
+            valid = OtpCode(
+                email="otp@example.com",
+                code_hash=hash_otp("654321"),
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+            )
+            db.add_all([expired, valid])
+            db.commit()
+
+            with self.assertRaises(HTTPException) as bypass_exc:
+                app_main.verify_code({"email": "otp@example.com", "code": "123456"}, Response(), db=db)
+            self.assertEqual(bypass_exc.exception.status_code, 400)
+            self.assertIsNone(db.scalar(select(OtpCode).where(OtpCode.email == "expired@example.com")))
+
+            verified = app_main.verify_code({"email": "otp@example.com", "code": "654321"}, Response(), db=db)
+            self.assertEqual(verified["user"]["email"], "otp@example.com")
+            self.assertEqual(len(db.scalars(select(OtpCode).where(OtpCode.email == "otp@example.com")).all()), 0)
+            self.assertFalse(verify_otp("000000", hash_otp("654321")))
+
+            # 3. Per-IP rate limit triggers HTTP 429 even across different emails
+            with patch.dict(app_main._otp_ip_requests, {}, clear=True), patch.object(
+                app_main, "OTP_IP_MAX_REQUESTS", 2
+            ), patch.object(app_main, "send_otp_code", return_value=True):
+                req_ip = SimpleNamespace(client=SimpleNamespace(host="203.0.113.9"), headers={})
+                app_main.request_otp({"email": "one@example.com"}, request=req_ip, db=db)
+                app_main.request_otp({"email": "two@example.com"}, request=req_ip, db=db)
+                with self.assertRaises(HTTPException) as ip_exc:
+                    app_main.request_otp({"email": "three@example.com"}, request=req_ip, db=db)
+                self.assertEqual(ip_exc.exception.status_code, 429)
+
+        # 4. Security headers & CSRF middleware enforcement
+        async def _call_mw(method: str, path: str, headers: list[tuple[bytes, bytes]]):
+            scope = {"type": "http", "method": method, "path": path, "headers": headers}
+            req = StarletteRequest(scope)
+            async def _ok(_r):
+                return Response(content=b'{"ok":true}', media_type="application/json")
+            return await app_main.security_and_csrf_middleware(req, _ok)
+
+        # State-changing request without X-Requested-With -> 403
+        r_no_csrf = _step_coro(_call_mw("POST", "/api/settings", []))
+        self.assertEqual(r_no_csrf.status_code, 403)
+
+        # State-changing request from disallowed Origin -> 403
+        r_bad_origin = _step_coro(
+            _call_mw("POST", "/api/settings", [(b"origin", b"https://evil.example"), (b"x-requested-with", b"XMLHttpRequest")])
+        )
+        self.assertEqual(r_bad_origin.status_code, 403)
+
+        # Allowed GET returns all security headers
+        r_ok = _step_coro(_call_mw("GET", "/api/health", []))
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertEqual(r_ok.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(r_ok.headers.get("X-Frame-Options"), "DENY")
+        self.assertIn("strict-origin-when-cross-origin", r_ok.headers.get("Referrer-Policy", ""))
+        self.assertIn("frame-ancestors 'none'", r_ok.headers.get("Content-Security-Policy", ""))
+
+    def test_security_input_limits_and_output_sanitization(self):
+        """Security Items 6 & 7: Outline/front_matter/PDF page limits enforced; raw HTML/JS neutralized in export HTML and sources."""
+        import io
+        from fastapi import HTTPException
+        from pypdf import PdfWriter
+        from app import main as app_main
+        from app.export import _JINJA_ENV, _as_html, _structured_sources
+        from app.models import User
+
+        def _step_coro(coro):
+            try:
+                coro.send(None)
+            except StopIteration as stop:
+                return stop.value
+            finally:
+                coro.close()
+            raise AssertionError("Coroutine suspended unexpectedly")
+
+        # 1. Outline & front_matter validation
+        with self.assertRaises(HTTPException):
+            app_main._validate_outline_payload([{"level": 1, "title": f"S{i}"} for i in range(200)], max_sections=150)
+        with self.assertRaises(HTTPException):
+            app_main._validate_outline_payload([{"level": 1, "title": "x" * 250}])
+        with self.assertRaises(HTTPException):
+            app_main._validate_front_matter_payload({"big": "a" * 40000})
+
+        # 2. PDF page limit enforced on /api/extract
+        writer = PdfWriter()
+        for _ in range(5):
+            writer.add_blank_page(width=200, height=200)
+        pdf_buf = io.BytesIO()
+        writer.write(pdf_buf)
+        pdf_bytes = pdf_buf.getvalue()
+
+        class _FakePdfUploadReq:
+            headers = {"X-Filename": "big.pdf"}
+            async def body(self):
+                return pdf_bytes
+
+        with patch.object(app_main, "MAX_PDF_PAGES", 3):
+            with self.assertRaises(HTTPException) as pdf_exc:
+                _step_coro(app_main.extract_pdf(_FakePdfUploadReq(), user=User(id="u_pdf", email="p@example.com")))
+            self.assertEqual(pdf_exc.exception.status_code, 400)
+            self.assertIn("page limit", pdf_exc.exception.detail.lower())
+
+        # 3. Output safety: raw HTML/script & javascript: links escaped/neutralized
+        unsafe_md = '<script>alert(1)</script> [click](javascript:alert(2)) **safe**'
+        rendered = _as_html(unsafe_md, source_count=1)
+        self.assertNotIn("<script>", rendered.lower())
+        self.assertIn("&lt;script&gt;", rendered)
+        self.assertNotIn("<a ", rendered.lower())
+        self.assertNotIn('href="javascript:', rendered.lower())
+
+        sources = _structured_sources([
+            {"title": "<img src=x onerror=alert(1)>", "url": "javascript:alert(1)"},
+            {"title": "Valid Paper", "url": "https://arxiv.org/abs/2401.00001"},
+        ])
+        self.assertEqual(sources[0]["url"], "")
+        self.assertEqual(sources[1]["url"], "https://arxiv.org/abs/2401.00001")
+        tmpl = _JINJA_ENV.from_string("<title>{{ title }}</title>")
+        self.assertEqual(tmpl.render(title="<script>x</script>"), "<title>&lt;script&gt;x&lt;/script&gt;</title>")
+
+    def test_privacy_export_delete_and_retention(self):
+        """Privacy Items 13 & 14: Download my data JSON, Delete account & all data (with confirm), and auto-retention purge."""
+        from datetime import datetime, timedelta, timezone
+        from fastapi import HTTPException, Response
+        from sqlalchemy import create_engine, select
+        from sqlalchemy.orm import sessionmaker
+        from app import main as app_main
+        from app.models import Base, ContactMessage, OtpCode, Run, Template, User, UserSettings
+        from app.security import hash_otp
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+        with TestSession() as db:
+            u1 = User(id="u_priv_1", email="delme@example.com")
+            u2 = User(id="u_priv_2", email="keepme@example.com")
+            db.add_all([
+                u1,
+                u2,
+                UserSettings(user_id="u_priv_1", notify_on_complete=False),
+                Run(id="r_p_1", user_id="u_priv_1", topic="My Run", report_type="auto", status="completed"),
+                Run(
+                    id="r_p_old",
+                    user_id="u_priv_2",
+                    topic="Old Retained Run",
+                    report_type="auto",
+                    status="completed",
+                    created_at=datetime.now(timezone.utc) - timedelta(days=45),
+                ),
+                Run(
+                    id="r_p_new",
+                    user_id="u_priv_2",
+                    topic="Recent Run",
+                    report_type="auto",
+                    status="completed",
+                    created_at=datetime.now(timezone.utc) - timedelta(days=5),
+                ),
+                Template(id="t_p_1", user_id="u_priv_1", name="Mine", outline_json=json.dumps([{"level": 1, "title": "A"}])),
+                OtpCode(email="delme@example.com", code_hash=hash_otp("111222"), expires_at=datetime.now(timezone.utc) + timedelta(minutes=5)),
+                ContactMessage(name="Del", email="delme@example.com", subject="Help", message="Please export", user_id="u_priv_1"),
+            ])
+            db.commit()
+
+            # 1. JSON data export
+            export_resp = app_main.export_my_data(user=u1, db=db)
+            self.assertIn("attachment", export_resp.headers.get("Content-Disposition", ""))
+            exported = json.loads(export_resp.body.decode("utf-8"))
+            self.assertEqual(exported["user"]["email"], "delme@example.com")
+            self.assertEqual(len(exported["runs"]), 1)
+            self.assertEqual(len(exported["templates"]), 1)
+            self.assertEqual(len(exported["contact_messages"]), 1)
+
+            # 2. Delete account requires explicit confirmation
+            with self.assertRaises(HTTPException) as conf_exc:
+                app_main.delete_my_account(Response(), payload={}, user=u1, db=db)
+            self.assertEqual(conf_exc.exception.status_code, 400)
+
+            res = app_main.delete_my_account(Response(), payload={"confirm": "DELETE"}, user=u1, db=db)
+            self.assertTrue(res["deleted"])
+            self.assertIsNone(db.get(User, "u_priv_1"))
+            self.assertIsNone(db.get(Run, "r_p_1"))
+            self.assertIsNone(db.get(Template, "t_p_1"))
+            self.assertIsNone(db.get(UserSettings, "u_priv_1"))
+            self.assertEqual(len(db.scalars(select(OtpCode).where(OtpCode.email == "delme@example.com")).all()), 0)
+            self.assertEqual(len(db.scalars(select(ContactMessage).where(ContactMessage.email == "delme@example.com")).all()), 0)
+
+            # 3. Other user's data untouched; retention purges only runs older than N days
+            self.assertIsNotNone(db.get(User, "u_priv_2"))
+            self.assertEqual(app_main.purge_old_runs(db, retention_days=0), 0)
+            removed = app_main.purge_old_runs(db, retention_days=30)
+            self.assertEqual(removed, 1)
+            self.assertIsNone(db.get(Run, "r_p_old"))
+            self.assertIsNotNone(db.get(Run, "r_p_new"))
+
+    def test_otp_proxy_headers_and_uniform_response(self):
+        """Items 1 & 2: X-Forwarded-For honors first hop only when TRUST_PROXY_HEADERS=true; /api/auth/request-otp returns identical status and body for existing vs non-existing emails."""
+        from types import SimpleNamespace
+        from fastapi import HTTPException
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app import main as app_main
+        from app.models import Base, User
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+        with TestSession() as db:
+            db.add(User(id="u_existing", email="existing@example.com"))
+            db.commit()
+
+            # 1. Existing vs non-existing email returns identical status & response body
+            with patch.dict(app_main._otp_ip_requests, {}, clear=True), patch.object(
+                app_main, "send_otp_code", return_value=True
+            ):
+                req_a = SimpleNamespace(client=SimpleNamespace(host="198.51.100.10"), headers={})
+                req_b = SimpleNamespace(client=SimpleNamespace(host="198.51.100.11"), headers={})
+                resp_existing = app_main.request_otp({"email": "existing@example.com"}, request=req_a, db=db)
+                resp_missing = app_main.request_otp({"email": "nonexistent@example.com"}, request=req_b, db=db)
+                self.assertEqual(resp_existing, resp_missing)
+
+            # 2. When TRUST_PROXY_HEADERS=True behind proxy 10.0.0.1, distinct X-Forwarded-For IPs use distinct buckets
+            with patch.dict(app_main._otp_ip_requests, {}, clear=True), patch.object(
+                app_main, "OTP_IP_MAX_REQUESTS", 1
+            ), patch.object(app_main, "TRUST_PROXY_HEADERS", True), patch.object(
+                app_main, "send_otp_code", return_value=True
+            ):
+                proxy_req_1 = SimpleNamespace(
+                    client=SimpleNamespace(host="10.0.0.1"),
+                    headers={"x-forwarded-for": "203.0.113.1, 10.0.0.1"},
+                )
+                proxy_req_2 = SimpleNamespace(
+                    client=SimpleNamespace(host="10.0.0.1"),
+                    headers={"x-forwarded-for": "203.0.113.2, 10.0.0.1"},
+                )
+                app_main.request_otp({"email": "u1@example.com"}, request=proxy_req_1, db=db)
+                # Second request from 203.0.113.1 hits limit
+                with self.assertRaises(HTTPException) as exc_1:
+                    app_main.request_otp({"email": "u1b@example.com"}, request=proxy_req_1, db=db)
+                self.assertEqual(exc_1.exception.status_code, 429)
+                # Different X-Forwarded-For IP (203.0.113.2) has its own bucket and succeeds
+                ok_2 = app_main.request_otp({"email": "u2@example.com"}, request=proxy_req_2, db=db)
+                self.assertTrue(ok_2["sent"])
+
+            # 3. When TRUST_PROXY_HEADERS=False, spoofed X-Forwarded-For headers share request.client.host bucket
+            with patch.dict(app_main._otp_ip_requests, {}, clear=True), patch.object(
+                app_main, "OTP_IP_MAX_REQUESTS", 1
+            ), patch.object(app_main, "TRUST_PROXY_HEADERS", False), patch.object(
+                app_main, "send_otp_code", return_value=True
+            ):
+                spoof_1 = SimpleNamespace(
+                    client=SimpleNamespace(host="198.51.100.50"),
+                    headers={"x-forwarded-for": "1.1.1.1"},
+                )
+                spoof_2 = SimpleNamespace(
+                    client=SimpleNamespace(host="198.51.100.50"),
+                    headers={"x-forwarded-for": "2.2.2.2"},
+                )
+                app_main.request_otp({"email": "s1@example.com"}, request=spoof_1, db=db)
+                with self.assertRaises(HTTPException) as exc_spoof:
+                    app_main.request_otp({"email": "s2@example.com"}, request=spoof_2, db=db)
+                self.assertEqual(exc_spoof.exception.status_code, 429)
+
+    def test_verified_test_count_matches_suite(self):
+        """Item 4: Keep VERIFIED_TEST_COUNT strictly synchronized with the real test count in backend/tests."""
+        from pathlib import Path
+        from app.agents.section_engine import VERIFIED_TEST_COUNT
+
+        test_dir = Path(__file__).resolve().parent
+        suite = unittest.TestLoader().discover(str(test_dir), pattern="test_college_quality.py")
+        real_count = suite.countTestCases()
+        self.assertEqual(
+            VERIFIED_TEST_COUNT,
+            real_count,
+            f"VERIFIED_TEST_COUNT ({VERIFIED_TEST_COUNT}) is stale; update it to {real_count}.",
+        )
+
+    def test_regression_theme_init_and_settings_watch_contract(self):
+        """Regression test for Bug A: theme-init.js, CSP, theme.ts, and Settings.tsx must align and never overwrite localStorage back to system."""
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent.parent
+        index_html = (root / "index.html").read_text(encoding="utf-8")
+        theme_init = (root / "public" / "theme-init.js").read_text(encoding="utf-8")
+        theme_ts = (root / "src" / "lib" / "theme.ts").read_text(encoding="utf-8")
+        settings_tsx = (root / "src" / "pages" / "Settings.tsx").read_text(encoding="utf-8")
+        vercel_json = (root / "vercel.json").read_text(encoding="utf-8")
+        headers_txt = (root / "public" / "_headers").read_text(encoding="utf-8")
+
+        self.assertIn('<script src="/theme-init.js"></script>', index_html)
+        self.assertIn('localStorage.getItem("citebolt-theme")', theme_init)
+        self.assertIn('STORAGE_KEY = "citebolt-theme"', theme_ts)
+        self.assertIn("script-src 'self'", vercel_json)
+        self.assertIn("script-src 'self'", headers_txt)
+        self.assertNotIn('setStoredTheme("system")', settings_tsx)
+        self.assertIn("watchSystemTheme(() => {\n      setTheme(getStoredTheme());", settings_tsx.replace("\r\n", "\n"))
+
+    def test_regression_settings_notify_and_theme_persist(self):
+        """Regression test for Bug B (and Item 5 refresh fix): PUT /api/settings persists notify_on_complete & theme across DB sessions; Settings.tsx does not silently swallow errors."""
+        from pathlib import Path
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app import main as app_main
+        from app.models import Base, User, UserSettings
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+        with TestSession() as db:
+            user = User(id="u_settings_1", email="settings@example.com")
+            db.add(user)
+            db.commit()
+
+            initial = app_main.get_settings(user=user, db=db)
+            self.assertFalse(initial["notify_on_complete"])
+            self.assertEqual(initial["theme"], "system")
+
+            updated = app_main.update_settings(
+                {
+                    "theme": "light",
+                    "default_report_type": "auto",
+                    "default_export_format": "md",
+                    "notify_on_complete": True,
+                },
+                user=user,
+                db=db,
+            )
+            self.assertTrue(updated["notify_on_complete"])
+            self.assertEqual(updated["theme"], "light")
+
+        with TestSession() as db2:
+            user2 = db2.get(User, "u_settings_1")
+            reloaded = app_main.get_settings(user=user2, db=db2)
+            self.assertTrue(reloaded["notify_on_complete"])
+            self.assertEqual(reloaded["theme"], "light")
+
+            row = db2.get(UserSettings, "u_settings_1")
+            self.assertTrue(bool(row.notify_on_complete))
+            self.assertEqual(row.theme, "light")
+
+            toggled_off = app_main.update_settings({"notify_on_complete": False}, user=user2, db=db2)
+            self.assertFalse(toggled_off["notify_on_complete"])
+
+        root = Path(__file__).resolve().parent.parent.parent
+        settings_tsx = (root / "src" / "pages" / "Settings.tsx").read_text(encoding="utf-8")
+        use_runs_ts = (root / "src" / "hooks" / "useRuns.ts").read_text(encoding="utf-8")
+        self.assertNotIn("// Preferences still apply locally when the API is unavailable.", settings_tsx)
+        self.assertIn("await persist({ notifyOnComplete: next })", settings_tsx)
+        self.assertIn("reloadTick", use_runs_ts)
+
+    def test_regression_personal_essay_sources_uploaded_first_and_web_filtered(self):
+        """Item 1: Uploaded documents are listed first ('uploaded by user'), irrelevant web results like 'An Ode to an ODE' are dropped, and empty web results report none found."""
+        from app.agents.research import (
+            extract_uploaded_sources,
+            filter_relevant_web_sources,
+            research_node,
+        )
+        from app.text import build_sources_markdown, filter_and_renumber_sources
+
+        essay_context = (
+            "--- autumn_letters.pdf ---\n"
+            "This personal essay reflects on walking along the coastal promenade in autumn, "
+            "grieving my grandfather's departure, and keeping handwritten notebooks."
+        )
+        uploaded = extract_uploaded_sources(essay_context)
+        self.assertEqual(len(uploaded), 1)
+        self.assertEqual(uploaded[0]["domain"], "uploaded by user")
+        self.assertIn("autumn_letters.pdf", uploaded[0]["title"])
+
+        irrelevant_web = [
+            {
+                "title": "An Ode to an ODE",
+                "url": "https://arxiv.org/abs/2401.00001",
+                "content": "Ordinary differential equations, Jacobian eigenvalues, and numerical Runge-Kutta solvers.",
+            }
+        ]
+        filtered = filter_relevant_web_sources(irrelevant_web, "Summarize this personal essay", essay_context)
+        self.assertEqual(filtered, [])
+
+        relevant_web = [
+            {
+                "title": "Reflective Personal Essays on Grief and Memory",
+                "url": "https://example.com/personal-essay-grief",
+                "content": "How handwritten notebooks anchor grief and autumn walks in memoir.",
+            }
+        ]
+        self.assertEqual(len(filter_relevant_web_sources(irrelevant_web + relevant_web, "Personal essay on grief", essay_context)), 1)
+
+        with patch("app.agents.research._collect_sources", return_value=irrelevant_web):
+            state = research_node({"topic": "Summarize this personal essay", "context": essay_context})
+        self.assertEqual(len(state["sources"]), 1)
+        self.assertEqual(state["sources"][0]["domain"], "uploaded by user")
+        self.assertIn("autumn_letters.pdf", state["sources"][0]["title"])
+        self.assertTrue(state.get("no_external_sources_found"))
+
+        # Even if report prose omitted [1], uploaded source remains numbered [1]
+        _, kept = filter_and_renumber_sources("## Summary\n\nNo inline cite here.", state["sources"])
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["number"], 1)
+        self.assertIn("No external sources were found.", build_sources_markdown([]))
+
+    def test_regression_general_mode_drops_fabricated_reception_usage_stats_culture(self):
+        """Item 2: Non-college grounding filter drops ungrounded reader reactions, critics, Substack/forum claims, therapeutic use, statistics, and named cultural groups."""
+        from app.agents.section_engine import filter_grounded_general_section
+
+        corpus = (
+            "The essay describes walking along the harbor and sorting old photographs in silence. "
+            "No external sources were retrieved."
+        )
+        fabricated_md = (
+            "## Reader Response and Critical Reception\n\n"
+            "Substack commenters praised the essay's gentle cadence. "
+            "Forum critics noted a shift in contemporary prose, while readers widely interpret the harbor as renewal. "
+            "Therapists have noted its therapeutic use in counseling sessions, and 68% of respondents in a survey reported feeling calmer. "
+            "In Confucian and Western cultural traditions, silence holds contrasting social meaning. "
+            "The essay focuses on walking along the harbor and sorting old photographs in silence."
+        )
+        filtered = filter_grounded_general_section(
+            "Reader Response and Critical Reception",
+            fabricated_md,
+            corpus,
+            allow_project_terms=False,
+        )
+        low = filtered.lower()
+        self.assertNotIn("substack", low)
+        self.assertNotIn("critics", low)
+        self.assertNotIn("readers widely", low)
+        self.assertNotIn("therapeutic", low)
+        self.assertNotIn("68%", low)
+        self.assertNotIn("survey", low)
+        self.assertNotIn("confucian", low)
+        self.assertNotIn("western cultural", low)
+        self.assertIn("sorting old photographs in silence", low)
+
+    def test_regression_essay_framing_never_calls_project_or_deployment(self):
+        """Item 3: Essay uploads are framed as essays/articles/poems across outline planning and section writing, never as a project/system/local deployment."""
+        from app.agents.section_engine import (
+            _is_college_pipeline,
+            infer_document_genre,
+            plan_outline,
+            run_section_pipeline,
+        )
+
+        essay_text = (
+            "--- quiet_morning.pdf ---\n"
+            "In this personal essay I trace my morning walks through the old market square and the memories tied to each shop."
+        )
+        self.assertFalse(_is_college_pipeline("auto", None, None, "Summary of quiet_morning.pdf"))
+        genre_info = infer_document_genre("Summary of quiet_morning.pdf", essay_text, None, "auto")
+        self.assertFalse(genre_info["is_project"])
+        self.assertEqual(genre_info["genre"], "personal essay")
+
+        # Fallback outline when LLM fails must NOT output 'Detailed Architecture and Capabilities'
+        with patch("app.agents.section_engine.generate_text", side_effect=RuntimeError("mock fail")):
+            fallback_outline = plan_outline("Analyze this essay", essay_text, "auto", 1800, "short")
+        titles_joined = " ".join(s["title"].lower() for s in fallback_outline)
+        self.assertNotIn("architecture", titles_joined)
+        self.assertIn("summary of key findings", titles_joined)
+
+        prompts_seen: list[str] = []
+
+        def fake_gen(prompt: str, **kwargs):
+            prompts_seen.append(prompt)
+            return (
+                "## Overview\n\nThis personal essay reflects on morning walks through the old market square [1].",
+                {"input_tokens": 10, "output_tokens": 15, "total_tokens": 25},
+            )
+
+        with patch("app.agents.section_engine.generate_text", side_effect=fake_gen), patch(
+            "app.agents.section_engine._collect_sources", return_value=[]
+        ):
+            res = run_section_pipeline(
+                {
+                    "topic": "Analyze my personal essay",
+                    "context": essay_text,
+                    "report_type": "auto",
+                    "length": "short",
+                    "outline": [{"level": 1, "title": "Overview", "target_words": 200}],
+                },
+                emit=lambda ev: None,
+                is_cancelled=lambda: False,
+            )
+        report_low = res["report"].lower()
+        self.assertIn("personal essay", report_low)
+        self.assertNotIn("local deployment", report_low)
+        self.assertNotIn("engineering report", report_low)
+        self.assertEqual(res["sources"][0]["domain"], "uploaded by user")
+        self.assertTrue(any("personal essay" in p.lower() for p in prompts_seen))
+
+    def test_regression_dangling_clauses_ordered_lists_and_heading_truncation(self):
+        """Item 4: Stripping figure refs leaves no broken 'is, which...' clauses; ordered lists renumber without gaps; headings like 'Summary of Key Findings' never lose leading words."""
+        from app.agents.section_engine import (
+            _strip_dangling_fig_refs,
+            renumber_ordered_lists,
+            strip_placeholders_and_empty_figures,
+        )
+        from app.text import clean_heading_title, clean_title
+
+        self.assertEqual(clean_heading_title("Summary of Key Findings"), "Summary of Key Findings")
+        self.assertEqual(clean_title("Summary of Key Findings"), "Summary of Key Findings")
+        self.assertEqual(clean_heading_title("Overview of Narrative Structure"), "Overview of Narrative Structure")
+
+        broken_fig_text = (
+            "## Transition\n\n"
+            "This bifurcation is illustrated in Fig. 1.1, which outlines the transition.\n\n"
+            "The narrative pivots cleanly, as illustrated in Fig. 1.2, which summarizes the shift."
+        )
+        cleaned = strip_placeholders_and_empty_figures(broken_fig_text)
+        self.assertNotIn("is, which", cleaned)
+        self.assertEqual(_strip_dangling_fig_refs("This bifurcation is, which outlines the transition."), "")
+        self.assertIn("The narrative pivots cleanly.", cleaned)
+
+        gapped_lists = (
+            "## Key Points\n\n"
+            "Second, the author recalls the train station.\n\n"
+            "Fourth, the essay closes on the porch.\n\n"
+            "1. Alpha\n"
+            "3. Gamma\n"
+            "5. Epsilon"
+        )
+        renumbered = renumber_ordered_lists(gapped_lists)
+        self.assertIn("First, the author recalls the train station.", renumbered)
+        self.assertIn("Second, the essay closes on the porch.", renumbered)
+        self.assertNotIn("Fourth", renumbered)
+        self.assertIn("1. Alpha\n2. Gamma\n3. Epsilon", renumbered)
+
+    def test_regression_normal_mode_strips_placeholders_and_regenerates_or_removes_empty_sections(self):
+        """Item 5: Normal mode strips all placeholders and empty figures, regenerates an empty section once from source text, removes persistently empty sections, and exports placeholder-free PDF."""
+        from app.agents.section_engine import run_section_pipeline
+        from app.export import markdown_to_pdf
+        from pypdf import PdfReader
+        import io
+
+        essay_context = (
+            "--- letters_home.pdf ---\n"
+            "The essay centers on letters written home during a snowy winter away from the coast."
+        )
+        calls = {"count": 0}
+
+        def fake_gen(prompt: str, **kwargs):
+            calls["count"] += 1
+            if "Summary of Key Findings" in prompt:
+                if "Rewrite ONLY the section" in prompt:
+                    return (
+                        "## Summary of Key Findings\n\n"
+                        "The letters home anchor the winter memories throughout the narrative [1].",
+                        {"input_tokens": 10, "output_tokens": 12, "total_tokens": 22},
+                    )
+                return (
+                    "## Summary of Key Findings\n\n"
+                    "[Add your Summary of Key Findings here.]\n\n"
+                    "Substack commenters debated this extensively.",
+                    {"input_tokens": 10, "output_tokens": 12, "total_tokens": 22},
+                )
+            if "Reader Response" in prompt:
+                return (
+                    "## Reader Response\n\n"
+                    "Forum critics on Reddit gave 85% approval in surveys.",
+                    {"input_tokens": 10, "output_tokens": 12, "total_tokens": 22},
+                )
+            return (
+                "## Overview\n\n"
+                "[Insert diagram here: Fig. 1.1 - Theme Flow]\n\n"
+                "Fig. 1.1: Theme Flow\n\n"
+                "The essay examines letters written home during a snowy winter [1].\n\n"
+                "[Add any additional contextual notes here.]",
+                {"input_tokens": 10, "output_tokens": 15, "total_tokens": 25},
+            )
+
+        with patch("app.agents.section_engine.generate_text", side_effect=fake_gen), patch(
+            "app.agents.section_engine._collect_sources", return_value=[]
+        ):
+            res = run_section_pipeline(
+                {
+                    "topic": "Winter Letters Essay Analysis",
+                    "context": essay_context,
+                    "report_type": "auto",
+                    "length": "short",
+                    "outline": [
+                        {"level": 1, "title": "Overview", "target_words": 200},
+                        {"level": 1, "title": "Summary of Key Findings", "target_words": 200},
+                        {"level": 1, "title": "Reader Response", "target_words": 200},
+                    ],
+                },
+                emit=lambda ev: None,
+                is_cancelled=lambda: False,
+            )
+
+        md = res["report"]
+        self.assertNotIn("[Insert diagram here", md)
+        self.assertNotIn("[Add your", md)
+        self.assertNotIn("[Add any additional", md)
+        self.assertNotIn("Fig. 1.1", md)
+        self.assertIn("## Summary of Key Findings", md)
+        self.assertIn("winter memories throughout the narrative", md)
+        # Persistently empty 'Reader Response' section removed completely
+        self.assertNotIn("## Reader Response", md)
+
+        pdf_bytes = markdown_to_pdf(md, topic="Winter Letters Essay Analysis", sources=res["sources"], report_type="auto")
+        pdf_text = "".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(pdf_bytes)).pages)
+        self.assertNotIn("Insert diagram", pdf_text)
+        self.assertNotIn("Add any additional", pdf_text)
+        self.assertIn("letters_home.pdf", pdf_text)
+        self.assertIn("uploaded by user", pdf_text)
 
 
 if __name__ == "__main__":

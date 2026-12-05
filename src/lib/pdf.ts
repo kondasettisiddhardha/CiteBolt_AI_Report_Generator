@@ -7,7 +7,8 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
 /** Extract text from a PDF in the browser, page by page. */
 export async function extractPdfInBrowser(file: File): Promise<string> {
   const data = new Uint8Array(await file.arrayBuffer());
-  const document = await pdfjsLib.getDocument({ data }).promise;
+  const loadingTask = pdfjsLib.getDocument({ data });
+  const document = await loadingTask.promise;
   const pages: string[] = [];
 
   try {
@@ -22,7 +23,7 @@ export async function extractPdfInBrowser(file: File): Promise<string> {
       if (text) pages.push(text);
     }
   } finally {
-    await document.destroy();
+    await loadingTask.destroy();
   }
 
   return pages.join("\n\n").trim();
@@ -36,6 +37,7 @@ export async function extractPdfOnServer(file: File): Promise<string> {
     headers: {
       "Content-Type": "application/pdf",
       "X-Filename": encodeURIComponent(file.name),
+      "X-Requested-With": "XMLHttpRequest",
     },
     body: await file.arrayBuffer(),
   });

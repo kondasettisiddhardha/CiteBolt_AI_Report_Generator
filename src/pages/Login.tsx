@@ -94,7 +94,7 @@ export default function Login() {
       setCooldown(30);
       setDigits(["", "", "", "", "", ""]);
       toast.message(data.detail);
-      if (!data.delivered) toast.message("Check the backend console for your code.");
+      if (!data.delivered) toast.message("Email delivery is unavailable in this environment.");
       transitionTo("code");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not send the code.");

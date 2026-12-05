@@ -8,6 +8,7 @@ import {
   GraduationCap,
 } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
+import { usePublicConfig } from "@/lib/config";
 import { saveDraft, useRequireAuth } from "@/lib/session";
 import { COLLEGE_OUTLINE_TEMPLATE } from "@/lib/collegeTemplate";
 
@@ -60,6 +61,8 @@ const ENTRIES: ExampleEntry[] = [
 export default function Examples() {
   const navigate = useNavigate();
   const { user } = useAuth();
+  const { enable_college_template: enableCollegeTemplate } = usePublicConfig();
+  const canUseCollege = enableCollegeTemplate || Boolean(user?.is_privileged);
   const requireAuth = useRequireAuth();
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -113,6 +116,7 @@ export default function Examples() {
       </header>
 
       {/* Featured Template: College project report format (BE Project Stage) */}
+      {canUseCollege && (
       <section className="mt-8 rounded-2xl border border-line bg-surface p-6 sm:p-7 shadow-sm space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
           <div className="space-y-2">
@@ -244,6 +248,7 @@ export default function Examples() {
           </div>
         )}
       </section>
+      )}
 
       <div className="mt-12">
         <h2 className="text-lg font-bold tracking-tight text-fg">General Research Topics</h2>

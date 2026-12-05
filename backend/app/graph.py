@@ -15,6 +15,7 @@ from app.agents.analysis import analysis_node
 from app.agents.research import research_node
 from app.agents.writer import writer_node
 from app.config import BACKOFF, RETRIES
+from app.errors import format_safe_error
 from app.state import ResearchState
 
 logger = logging.getLogger(__name__)
@@ -56,8 +57,9 @@ def _run_with_retry(node_fn, state: ResearchState, node_name: str) -> ResearchSt
         except Exception as exc:  # pragma: no cover - network
             logger.warning("Node '%s' attempt %d failed: %s", node_name, attempt, exc)
             if attempt == RETRIES:
+                code, safe_msg = format_safe_error(exc, default_code="ERR_RUN_FAILED")
                 state.setdefault("errors", []).append(
-                    {"node": node_name, "error": str(exc)}
+                    {"node": node_name, "error": safe_msg, "error_code": code}
                 )
                 return state
             time.sleep(BACKOFF * attempt)
@@ -179,7 +181,8 @@ def stream_pipeline(
                     next_index += 1
     except Exception as exc:  # pragma: no cover - defensive
         logger.exception("Pipeline failed")
-        emit({"type": "error", "message": f"The pipeline stopped: {exc}"})
+        code, safe_msg = format_safe_error(exc, default_code="ERR_PIPELINE")
+        emit({"type": "error", "message": safe_msg, "error_code": code})
         return state
 
     report = state.get("report", "")
@@ -194,8 +197,9 @@ def stream_pipeline(
         )
     else:
         errors = state.get("errors") or []
-        message = errors[-1].get("error") if errors else "No report was produced."
-        emit({"type": "error", "message": message or "No report was produced."})
+        raw_err = errors[-1].get("error") if errors else None
+        code, safe_msg = format_safe_error(raw_err, default_code="ERR_RUN_FAILED")
+        emit({"type": "error", "message": safe_msg, "error_code": code})
 
     return state
 

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
+import { API_BASE } from "@/lib/api";
 
 export interface SessionUser {
   id: string;
@@ -7,6 +8,7 @@ export interface SessionUser {
   runs_today?: number;
   daily_limit?: number;
   runs_left?: number;
+  is_privileged?: boolean;
 }
 
 interface AuthValue {
@@ -24,7 +26,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const refresh = useCallback(async () => {
     try {
-      const data = await fetch("/api/auth/me", { credentials: "include" }).then((r) =>
+      const data = await fetch(`${API_BASE}/api/auth/me`, { credentials: "include" }).then((r) =>
         r.ok ? r.json() : null
       );
       if (data?.user) setUser(data.user);
@@ -42,7 +44,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async () => {
     try {
-      await fetch("/api/auth/logout", { method: "POST", credentials: "include" }).then((r) =>
+      await fetch(`${API_BASE}/api/auth/logout`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "X-Requested-With": "XMLHttpRequest" },
+      }).then((r) =>
         r.ok || true
       );
     } finally {

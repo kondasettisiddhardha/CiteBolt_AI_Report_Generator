@@ -32,12 +32,18 @@ export function setStoredTheme(preference: ThemePreference): void {
 export function watchSystemTheme(onChange: () => void): () => void {
   if (typeof window === "undefined") return () => {};
   const media = window.matchMedia("(prefers-color-scheme: dark)");
+  const onMediaChange = () => {
+    if (getStoredTheme() === "system") {
+      applyTheme("system");
+    }
+    onChange();
+  };
   const listener = () => onChange();
-  media.addEventListener("change", listener);
+  media.addEventListener("change", onMediaChange);
   window.addEventListener("citebolt-theme-change", listener);
   window.addEventListener("storage", listener);
   return () => {
-    media.removeEventListener("change", listener);
+    media.removeEventListener("change", onMediaChange);
     window.removeEventListener("citebolt-theme-change", listener);
     window.removeEventListener("storage", listener);
   };

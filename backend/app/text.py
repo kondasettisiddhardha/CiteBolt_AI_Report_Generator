@@ -51,14 +51,40 @@ def normalize_text(markdown: str) -> str:
     return text.strip()
 
 
-def clean_title(raw: str, fallback_topic: str = "") -> str:
+def clean_heading_title(raw: str) -> str:
+    """Clean a section heading without stripping leading words like 'Summary' or 'Overview'."""
+    value = normalize_text(raw or "")
+    value = value.strip().strip("#").strip().strip('"').strip("'").strip()
+    value = value.rstrip(".")
+    return value or "Section"
+
+
+def is_college_template_report(
+    report_type: str = "",
+    topic: str = "",
+    markdown: str = "",
+) -> bool:
+    """Return True only when the run actually uses the college/template report format."""
+    rt = (report_type or "").strip().lower()
+    if rt in ("college", "template"):
+        return True
+    low_topic = (topic or "").lower()
+    if "college project report" in low_topic:
+        return True
+    if markdown and re.search(r"(?:^|\n)##\s+(?:title page|certificate)\b", markdown, re.IGNORECASE):
+        return True
+    return False
+
+
+def clean_title(raw: str, fallback_topic: str = "", *, strip_imperative: bool = True) -> str:
     value = normalize_text(raw or "")
     value = value.strip().strip("#").strip().strip('"').strip("'").strip()
     value = value.rstrip(".")
 
-    stripped = _IMPERATIVE_PREFIXES.sub("", value).strip(" :.-\t")
-    if stripped and stripped.lower() != value.lower():
-        value = stripped
+    if strip_imperative:
+        stripped = _IMPERATIVE_PREFIXES.sub("", value).strip(" :.-\t")
+        if stripped and stripped.lower() != value.lower():
+            value = stripped
 
     if len(value.split()) > 16:
         value = " ".join(value.split()[:16]).rstrip(",;:")
@@ -66,9 +92,10 @@ def clean_title(raw: str, fallback_topic: str = "") -> str:
     lowered = value.lower()
     if not value or lowered.startswith(("here is", "here's", "report:", "title:")):
         value = normalize_text(fallback_topic).strip().rstrip(".")
-        stripped = _IMPERATIVE_PREFIXES.sub("", value).strip(" :.-\t")
-        if stripped:
-            value = stripped
+        if strip_imperative:
+            stripped = _IMPERATIVE_PREFIXES.sub("", value).strip(" :.-\t")
+            if stripped:
+                value = stripped
 
     if not value:
         value = "Report"
@@ -138,7 +165,7 @@ def prepare_report(
         title = clean_title("", fallback_topic=topic)
         return title, ""
 
-    is_template = (report_type in ("college", "template")) or ("college" in (topic or "").lower())
+    is_template = is_college_template_report(report_type, topic, normalized)
     if not is_template:
         normalized = strip_heading_numbering(normalized)
 
@@ -166,29 +193,50 @@ def prepare_report(
     return title, cleaned_markdown
 
 
+def _is_uploaded_source(src: dict[str, Any]) -> bool:
+    return bool(
+        src.get("is_uploaded")
+        or src.get("uploaded_by_user")
+        or str(src.get("domain") or "").strip().lower() == "uploaded by user"
+    )
+
+
 def _normalise_sources_list(
     sources: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
-    cleaned: list[dict[str, Any]] = []
+    uploaded: list[dict[str, Any]] = []
+    web: list[dict[str, Any]] = []
     seen: dict[str, dict[str, Any]] = {}
     for position, src in enumerate(sources or [], start=1):
         if not isinstance(src, dict):
             continue
         url = str(src.get("url") or "").strip()
-        title = str(src.get("title") or url or "Untitled source").strip()
+        is_up = _is_uploaded_source(src)
+        title = str(src.get("title") or src.get("filename") or url or "Untitled source").strip()
         try:
-            orig_id = int(src.get("id") or src.get("index") or position)
+            orig_id = int(src.get("id") or src.get("number") or src.get("index") or src.get("source_index") or position)
         except (TypeError, ValueError):
             orig_id = position
-        key = url.lower().rstrip("/") or title.lower()
+        if is_up:
+            key = f"uploaded:{str(src.get('filename') or title).lower()}"
+        else:
+            key = url.lower().rstrip("/") or title.lower()
         if key in seen:
             seen[key]["orig_ids"].append(orig_id)
             continue
         entry = {**src, "title": title, "url": url, "orig_ids": [orig_id]}
+        if is_up:
+            entry["is_uploaded"] = True
+            entry["uploaded_by_user"] = True
+            entry["domain"] = "uploaded by user"
+            uploaded.append(entry)
+        else:
+            web.append(entry)
         seen[key] = entry
-        cleaned.append(entry)
+    cleaned = uploaded + web
     for new_id, entry in enumerate(cleaned, start=1):
         entry["id"] = new_id
+        entry["number"] = new_id
     return cleaned
 
 
@@ -312,6 +360,19 @@ def filter_and_renumber_sources(
 
     cited_order: list[int] = []
     seen = set()
+
+    # Always keep uploaded documents first (1..K), even if the writer omitted [n].
+    for idx, s in enumerate(sources, start=1):
+        if _is_uploaded_source(s):
+            sid = s.get("id") or s.get("number") or idx
+            try:
+                sid_int = int(sid)
+            except (ValueError, TypeError):
+                sid_int = idx
+            if id(s) not in seen:
+                seen.add(id(s))
+                cited_order.append(sid_int)
+
     for m in re.finditer(r"\[(\d{1,3})\]", markdown):
         num = int(m.group(1))
         if num in source_map:
@@ -425,13 +486,21 @@ def domain_of(url: str) -> str:
 
 def build_sources_markdown(sources: list[dict[str, Any]]) -> str:
     lines: list[str] = ["## Sources", ""]
+    if not sources:
+        lines.append("No external sources were found.")
+        return "\n".join(lines) + "\n"
     for i, s in enumerate(sources, start=1):
-        title = normalize_text(str(s.get("title") or f"Source {i}"))
+        title = normalize_text(str(s.get("title") or s.get("filename") or f"Source {i}"))
         url = str(s.get("url") or "")
+        is_up = _is_uploaded_source(s)
         desc = source_description(s)
-        entry = f"{i}. [{title}]({url})"
-        if url:
-            entry += f" — {domain_of(url)}"
+        if is_up or not url:
+            label = "uploaded by user" if is_up else domain_of(url)
+            entry = f"{i}. **{title}**"
+            if label:
+                entry += f" — {label}"
+        else:
+            entry = f"{i}. [{title}]({url}) — {domain_of(url)}"
         if desc:
             entry += f": {desc}"
         lines.append(entry)
@@ -458,11 +527,13 @@ def slide_in(
 def build_source_entries(sources: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for idx, raw in enumerate(sources or [], start=1):
+        is_up = _is_uploaded_source(raw) if isinstance(raw, dict) else False
+        url = "" if is_up else str(raw.get("url") or "")
         item: dict[str, Any] = {
             "n": idx,
-            "title": normalize_text(str(raw.get("title") or f"Source {idx}")),
-            "url": str(raw.get("url") or ""),
-            "domain": domain_of(str(raw.get("url") or "")),
+            "title": normalize_text(str(raw.get("title") or raw.get("filename") or f"Source {idx}")),
+            "url": url,
+            "domain": "uploaded by user" if is_up else domain_of(url),
         }
         item["year"] = _year_of(str(raw.get("pub_date") or raw.get("published") or ""))
         items.append(item)
@@ -475,9 +546,13 @@ def _year_of(text: str) -> str:
 
 
 _IMPERATIVE_PREFIXES = re.compile(
-    r"^(?:(?:write|generate|create|produce|build|make|draft|summarize|research|give)\s+"
-    r"(?:me\s+)?(?:a|an|the)?\s*)?"
-    r"(?:(?:report|brief|article|overview|summary|analysis)\s*(?:about|on|for|:)?\s*)?",
+    r"^(?:"
+    r"(?:write|generate|create|produce|build|make|draft|summarize|research|give)\s+"
+    r"(?:me\s+)?(?:a|an|the)?\s*"
+    r"(?:(?:report|brief|article|overview|summary|analysis)\s*(?:about|on|for|:)?\s*)?"
+    r"|"
+    r"(?:report|brief|article|overview|summary|analysis)\s+(?:about|on|for|:)\s*"
+    r")",
     re.IGNORECASE,
 )
 

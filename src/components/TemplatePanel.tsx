@@ -10,6 +10,9 @@ import {
   Upload,
 } from "lucide-react";
 import { toast } from "sonner";
+import { API_BASE, api } from "@/lib/api";
+import { useConfirm } from "@/components/ConfirmDialog";
+import { usePublicConfig } from "@/lib/config";
 import {
   type OutlineSection,
   type TeamMember,
@@ -67,9 +70,11 @@ export default function TemplatePanel({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isExpanded, setIsExpanded] = useState(Boolean(outline && outline.length > 0));
   const [savedTemplates, setSavedTemplates] = useState<SavedTemplateItem[]>([]);
+  const { confirm } = useConfirm();
+  const { enable_citebolt_preset: enableCiteboltPreset } = usePublicConfig();
 
   useEffect(() => {
-    fetch("/api/templates", { credentials: "include" })
+    fetch(`${API_BASE}/api/templates`, { credentials: "include" })
       .then((res) => (res.ok ? res.json() : []))
       .then((data) => {
         if (Array.isArray(data)) setSavedTemplates(data);
@@ -134,6 +139,23 @@ export default function TemplatePanel({
     toast.success(`Applied template: ${tmpl.name}`);
   };
 
+  const handleDeleteSaved = async (tmpl: SavedTemplateItem) => {
+    const confirmed = await confirm({
+      title: "Delete template?",
+      message: `Delete “${tmpl.name}”? This cannot be undone.`,
+      confirmLabel: "Delete",
+      tone: "danger",
+    });
+    if (!confirmed) return;
+    try {
+      await api(`/api/templates/${tmpl.id}`, { method: "DELETE" });
+      setSavedTemplates((prev) => prev.filter((item) => item.id !== tmpl.id));
+      toast.success(`Deleted template: ${tmpl.name}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not delete template.");
+    }
+  };
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -150,8 +172,9 @@ export default function TemplatePanel({
     formData.append("file", file);
 
     try {
-      const res = await fetch("/api/templates/outline", {
+      const res = await fetch(`${API_BASE}/api/templates/outline`, {
         method: "POST",
+        headers: { "X-Requested-With": "XMLHttpRequest" },
         body: formData,
         credentials: "include",
       });
@@ -260,6 +283,7 @@ export default function TemplatePanel({
   };
 
   const handleApplyCiteboltPreset = () => {
+    if (!enableCiteboltPreset) return;
     const activeOutline =
       outline && outline.length > 0
         ? outline
@@ -370,25 +394,52 @@ export default function TemplatePanel({
       {!hasTemplate && (
         <div className="space-y-3">
           {savedTemplates.length > 0 && (
-            <div className="flex flex-wrap items-center gap-3">
-              <select
-                aria-label="Use saved template"
-                onChange={(e) => {
-                  const tmpl = savedTemplates.find((t) => t.id === e.target.value);
-                  if (tmpl) handleUseSaved(tmpl);
-                }}
-                defaultValue=""
-                className="rounded-lg border border-line bg-bg px-3 py-1.5 text-xs text-fg focus:outline-none"
-              >
-                <option value="" disabled>
-                  Use saved template...
-                </option>
-                {savedTemplates.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name} ({t.outline.length} sections)
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Use saved template"
+                  onChange={(e) => {
+                    const tmpl = savedTemplates.find((t) => t.id === e.target.value);
+                    if (tmpl) handleUseSaved(tmpl);
+                  }}
+                  defaultValue=""
+                  className="rounded-lg border border-line bg-bg px-3 py-1.5 text-xs text-fg focus:outline-none"
+                >
+                  <option value="" disabled>
+                    Use saved template...
                   </option>
+                  {savedTemplates.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} ({t.outline.length} sections)
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {savedTemplates.map((t) => (
+                  <span
+                    key={t.id}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-line bg-bg px-2.5 py-1 text-[11px] text-fg"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleUseSaved(t)}
+                      className="font-medium hover:text-accent"
+                    >
+                      {t.name}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteSaved(t)}
+                      aria-label={`Delete template ${t.name}`}
+                      title={`Delete ${t.name}`}
+                      className="rounded p-0.5 text-muted transition-colors hover:text-red-500"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </span>
                 ))}
-              </select>
+              </div>
             </div>
           )}
 
@@ -608,17 +659,19 @@ export default function TemplatePanel({
                   Supplies ground truth for chapters 3-10 so technical details (tables, endpoints, deployment) are never invented.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleApplyCiteboltPreset}
-                className={`self-start sm:self-auto inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                  collegeForm.useCiteboltPreset
-                    ? "border-accent bg-accent/10 text-accent"
-                    : "border-line bg-surface text-fg hover:bg-surface-hover hover:border-accent"
-                }`}
-              >
-                {collegeForm.useCiteboltPreset ? "✓ CiteBolt project facts applied" : "Use CiteBolt project facts"}
-              </button>
+              {enableCiteboltPreset && (
+                <button
+                  type="button"
+                  onClick={handleApplyCiteboltPreset}
+                  className={`self-start sm:self-auto inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    collegeForm.useCiteboltPreset
+                      ? "border-accent bg-accent/10 text-accent"
+                      : "border-line bg-surface text-fg hover:bg-surface-hover hover:border-accent"
+                  }`}
+                >
+                  {collegeForm.useCiteboltPreset ? "✓ CiteBolt project facts applied" : "Use CiteBolt project facts"}
+                </button>
+              )}
             </div>
             <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
               <div>

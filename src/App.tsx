@@ -6,6 +6,7 @@ import {
 } from "react-router-dom";
 import type { ReactNode } from "react";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
+import { ConfirmProvider } from "@/components/ConfirmDialog";
 import AppShell from "@/components/AppShell";
 import Landing from "@/pages/Landing";
 import Login from "@/pages/Login";
@@ -96,7 +97,9 @@ export default function App() {
 
   return (
     <AuthProvider>
-      <RouterProvider router={router} />
+      <ConfirmProvider>
+        <RouterProvider router={router} />
+      </ConfirmProvider>
     </AuthProvider>
   );
 }

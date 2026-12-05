@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { API_BASE, api, exportUrl } from "@/lib/api";
+import { useConfirm } from "@/components/ConfirmDialog";
 import {
   getNotifyWhenReadyChoice,
   isBrowserNotificationSupported,
@@ -84,6 +85,7 @@ function formatMSS(seconds?: number): string {
 export default function RunProgress() {
   const { id = "" } = useParams();
   const navigate = useNavigate();
+  const { confirm } = useConfirm();
   const [run, setRun] = useState<RunDetail | null>(null);
   const [steps, setSteps] = useState<Record<string, { state: StepState; message?: string }>>({
     research: { state: "idle" },
@@ -167,7 +169,7 @@ export default function RunProgress() {
     }
     if (data.total_sections && data.total_sections > 0) {
       setSectionProgress((prev) => {
-        const idx = data.completed_sections || 0;
+        const idx = Math.min(data.completed_sections || 0, data.total_sections!);
         if (!prev || idx > prev.index) {
           return {
             index: idx,
@@ -178,7 +180,10 @@ export default function RunProgress() {
         return prev;
       });
     }
-    if (data.status === "failed" && data.error_message) setFatalError(data.error_message);
+    if (data.status === "failed" && data.error_message) {
+      const msg = String(data.error_message).split("\n")[0].slice(0, 220);
+      setFatalError(msg);
+    }
     if (data.status === "completed") {
       setSteps({
         research: { state: "done", message: "Sources gathered" },
@@ -235,8 +240,9 @@ export default function RunProgress() {
             const event: StageEvent = JSON.parse(line.slice(6));
 
             if (event.type === "section_progress" && event.section_index && event.total_sections) {
+              const clampedIdx = Math.min(event.section_index, event.total_sections);
               setSectionProgress({
-                index: event.section_index,
+                index: clampedIdx,
                 total: event.total_sections,
                 title: event.section_title || "",
                 eta_seconds: event.eta_seconds,
@@ -279,7 +285,9 @@ export default function RunProgress() {
                 navigate(`/reports/${id}`, { replace: true });
               }
             } else if (event.type === "error") {
-              setFatalError(event.error ?? event.message ?? "An error occurred.");
+              const rawMsg = event.error ?? event.message ?? "An error occurred.";
+              const safeUiMsg = String(rawMsg).split("\n")[0].slice(0, 220);
+              setFatalError(safeUiMsg);
               await loadRun();
             }
           }
@@ -357,7 +365,16 @@ export default function RunProgress() {
   }
 
   async function remove() {
-    if (!window.confirm("Delete this run? This cannot be undone.")) return;
+    const runTitle = run?.title?.trim() || run?.topic;
+    const confirmed = await confirm({
+      title: "Delete run?",
+      message: runTitle
+        ? `Delete “${runTitle}”? This cannot be undone.`
+        : "Delete this run? This cannot be undone.",
+      confirmLabel: "Delete",
+      tone: "danger",
+    });
+    if (!confirmed) return;
     try {
       await api(`/api/runs/${id}`, { method: "DELETE" });
       toast.success("Run deleted");
@@ -549,12 +566,17 @@ export default function RunProgress() {
           </ol>
 
           {/* Section-by-section live progress indicator */}
-          {sectionProgress && (
+          {sectionProgress && (() => {
+            const clampedIndex = Math.min(sectionProgress.index, sectionProgress.total);
+            const progressPct = sectionProgress.total > 0
+              ? Math.min(100, Math.round((clampedIndex / sectionProgress.total) * 100))
+              : 0;
+            return (
             <div className="mt-6 rounded-xl border border-accent/30 bg-accent-soft/30 p-4">
               <div className="flex items-center justify-between text-xs font-semibold text-fg">
                 <span className="flex items-center gap-1.5 text-accent">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Writing section {sectionProgress.index} of {sectionProgress.total}
+                  Writing section {clampedIndex} of {sectionProgress.total}
                   {sectionProgress.waiting_rate_limit && (
                     <span className="ml-2 inline-flex items-center rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">
                       waiting for rate limit
@@ -579,7 +601,7 @@ export default function RunProgress() {
                     </span>
                   )}
                   <span className="tabular-nums text-muted">
-                    {Math.round((sectionProgress.index / sectionProgress.total) * 100)}%
+                    {progressPct}%
                   </span>
                 </div>
               </div>
@@ -591,12 +613,13 @@ export default function RunProgress() {
                 <div
                   className="h-full rounded-full bg-accent transition-all duration-300"
                   style={{
-                    width: `${Math.round((sectionProgress.index / sectionProgress.total) * 100)}%`,
+                    width: `${progressPct}%`,
                   }}
                 />
               </div>
             </div>
-          )}
+            );
+          })()}
         </section>
       )}
 

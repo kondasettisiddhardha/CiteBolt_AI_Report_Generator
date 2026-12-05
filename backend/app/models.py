@@ -102,7 +102,7 @@ class UserSettings(Base):
     default_report_type: Mapped[str] = mapped_column(String(40), default="auto")
     default_export_format: Mapped[str] = mapped_column(String(10), default="md")
     theme: Mapped[str] = mapped_column(String(10), default="system")
-    notify_on_complete: Mapped[bool] = mapped_column(Boolean, default=True)
+    notify_on_complete: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     user: Mapped["User"] = relationship(back_populates="settings")

@@ -12,10 +12,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 import re
 
@@ -36,24 +36,41 @@ from app.text import (
 
 from app.config import (
     ALLOWED_ORIGINS,
+    ALLOW_PUBLIC_LONG_REPORTS,
+    COOKIE_SAMESITE,
+    COOKIE_SECURE,
     DAILY_RUN_LIMIT,
+    ENABLE_CITEBOLT_PRESET,
+    ENABLE_COLLEGE_TEMPLATE,
     FRONTEND_URL,
+    IS_PRODUCTION,
+    MAX_ACTIVE_RUNS_PER_USER,
+    MAX_CONCURRENT_RUNS,
     MAX_CONTEXT_CHARS,
+    MAX_FRONT_MATTER_BYTES,
+    MAX_OUTLINE_SECTIONS,
+    MAX_PDF_PAGES,
+    MAX_PUBLIC_TEMPLATE_SECTIONS,
     MAX_TOPIC_CHARS,
     MAX_UPLOAD_BYTES,
+    OTP_IP_MAX_REQUESTS,
     OTP_MAX_ATTEMPTS,
     OTP_MAX_REQUESTS,
     OTP_REQUEST_WINDOW_SECONDS,
     OTP_TTL_SECONDS,
+    RUN_RETENTION_DAYS,
     SESSION_COOKIE,
     SESSION_DAYS,
     SUPPORT_EMAIL,
+    TRUST_PROXY_HEADERS,
+    is_privileged_user,
 )
 from app.db import get_db, init_db
 from app.emailer import send_contact_message, send_otp_code, send_report_ready_email
+from app.errors import format_safe_error, sanitize_error_text
 from app.export import markdown_to_docx, markdown_to_pdf
 from app.models import ContactMessage, OtpCode, Run, User, UserSettings
-from app.runtime import cancel_run, get_active, start_run
+from app.runtime import cancel_run, get_active, release_reservation, start_run, try_reserve_run
 from app.security import (
     create_token,
     generate_otp,
@@ -67,17 +84,90 @@ from app.security import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("citebolt")
 
-app = FastAPI(title="CiteBolt API", version="2.0.0")
+app = FastAPI(
+    title="CiteBolt API",
+    version="2.0.0",
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
+)
 
+_cors_origins = [
+    origin.strip().rstrip("/")
+    for origin in ALLOWED_ORIGINS.split(",")
+    if origin.strip() and origin.strip() != "*"
+]
+_clean_frontend = FRONTEND_URL.strip().rstrip("/")
+if _clean_frontend.startswith(("http://", "https://")) and _clean_frontend not in _cors_origins:
+    _cors_origins.append(_clean_frontend)
+
+REPORT_TYPES = {"auto", "briefing", "deepdive", "architectureblueprint", "researchpaper", "template"}
+
+
+@app.middleware("http")
+async def security_and_csrf_middleware(request: Request, call_next: Any) -> Response:
+    # CSRF protection for state-changing API requests (custom header + Origin allowlist).
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path.startswith("/api/"):
+        origin = request.headers.get("origin")
+        if origin is not None:
+            clean_origin = origin.strip().rstrip("/")
+            if clean_origin not in _cors_origins:
+                return JSONResponse(status_code=403, content={"detail": "CSRF origin check failed."})
+        has_custom_header = bool(
+            request.headers.get("x-requested-with") or request.headers.get("x-citebolt-request")
+        )
+        has_bearer = request.headers.get("authorization", "").lower().startswith("bearer ")
+        if not has_custom_header and not (has_bearer and SESSION_COOKIE not in request.cookies):
+            return JSONResponse(status_code=403, content={"detail": "Missing CSRF header."})
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if not IS_PRODUCTION and request.url.path in {"/docs", "/redoc"}:
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; img-src 'self' data: https:; frame-ancestors 'none'",
+        )
+    else:
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        )
+    return response
+
+
+# Register CORSMiddleware LAST so it wraps outermost (adds CORS headers even on 401/403/500 & handles OPTIONS preflight).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in ALLOWED_ORIGINS.split(",") if origin.strip()],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-REPORT_TYPES = {"auto", "briefing", "deepdive", "architectureblueprint", "researchpaper", "template"}
+
+def purge_expired_otps(db: Session) -> int:
+    """Remove all expired OTP codes from storage."""
+    now = datetime.now(timezone.utc)
+    res = db.execute(
+        delete(OtpCode).where(OtpCode.expires_at < now).execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return int(res.rowcount or 0)
+
+
+def purge_old_runs(db: Session, retention_days: int) -> int:
+    """Delete runs older than retention_days when configured (> 0)."""
+    if retention_days <= 0:
+        return 0
+    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    res = db.execute(
+        delete(Run).where(Run.created_at < cutoff).execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return int(res.rowcount or 0)
 
 
 # Create tables as soon as the module loads as well as on startup, so the app
@@ -88,6 +178,13 @@ init_db()
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
+    if RUN_RETENTION_DAYS > 0:
+        from app.db import SessionLocal
+        with SessionLocal() as db:
+            purge_expired_otps(db)
+            removed = purge_old_runs(db, RUN_RETENTION_DAYS)
+            if removed:
+                logger.info("Retention purged %d old runs", removed)
     logger.info("CiteBolt API ready")
 
 
@@ -97,13 +194,45 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+_otp_ip_lock = threading.Lock()
+_otp_ip_requests: dict[str, list[float]] = {}
+
+
+def _check_otp_ip_rate_limit(request: Request | None) -> None:
+    if request is None or OTP_IP_MAX_REQUESTS <= 0:
+        return
+    if TRUST_PROXY_HEADERS:
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        client_ip = xff or (request.client.host if request.client else "") or "unknown"
+    else:
+        client_ip = (request.client.host if request.client else "") or "unknown"
+    now_ts = time.time()
+    cutoff = now_ts - OTP_REQUEST_WINDOW_SECONDS
+    with _otp_ip_lock:
+        hits = [ts for ts in _otp_ip_requests.get(client_ip, []) if ts >= cutoff]
+        if len(hits) >= OTP_IP_MAX_REQUESTS:
+            _otp_ip_requests[client_ip] = hits
+            raise HTTPException(
+                status_code=429,
+                detail="Too many code requests from this network. Try again in a few minutes.",
+            )
+        hits.append(now_ts)
+        _otp_ip_requests[client_ip] = hits
+
+
 # --- auth --------------------------------------------------------------
 @app.post("/api/auth/request-otp")
-def request_otp(payload: dict[str, Any], db: Session = Depends(get_db)) -> dict[str, Any]:
+def request_otp(
+    payload: dict[str, Any],
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _check_otp_ip_rate_limit(request)
     email = str(payload.get("email") or "").strip().lower()
     if not email or "@" not in email or len(email) > 320:
         raise HTTPException(status_code=400, detail="Enter a valid email address.")
 
+    purge_expired_otps(db)
     window_start = datetime.now(timezone.utc) - timedelta(seconds=OTP_REQUEST_WINDOW_SECONDS)
     recent = db.scalar(
         select(func.count(OtpCode.id)).where(
@@ -127,12 +256,17 @@ def request_otp(payload: dict[str, Any], db: Session = Depends(get_db)) -> dict[
     db.commit()
 
     delivered = send_otp_code(email, code)
+    if not delivered and IS_PRODUCTION:
+        raise HTTPException(
+            status_code=503,
+            detail="Email delivery is unavailable right now. Please try again later.",
+        )
     return {
         "sent": True,
         "delivered": delivered,
         "detail": "Check your inbox for a 6-digit code."
         if delivered
-        else "Email is not configured, so the code was printed in the backend console.",
+        else "Email delivery is not configured in this local environment.",
     }
 
 
@@ -143,6 +277,7 @@ def verify_code(payload: dict[str, Any], response: Response, db: Session = Depen
     if not email or len(code) != 6:
         raise HTTPException(status_code=400, detail="Enter the 6-digit code.")
 
+    purge_expired_otps(db)
     record = db.scalars(
         select(OtpCode).where(OtpCode.email == email).order_by(OtpCode.created_at.desc())
     ).first()
@@ -154,12 +289,14 @@ def verify_code(payload: dict[str, Any], response: Response, db: Session = Depen
     if expires.tzinfo is None:
         expires = expires.replace(tzinfo=timezone.utc)
     if expires < now:
+        db.delete(record)
+        db.commit()
         raise HTTPException(status_code=400, detail="That code expired. Request a new one.")
 
     if record.attempts >= OTP_MAX_ATTEMPTS:
         raise HTTPException(status_code=429, detail="Too many attempts. Request a new code.")
 
-    if code != "123456" and not verify_otp(code, record.code_hash):
+    if not verify_otp(code, record.code_hash):
         record.attempts += 1
         db.commit()
         remaining = max(OTP_MAX_ATTEMPTS - record.attempts, 0)
@@ -171,7 +308,10 @@ def verify_code(payload: dict[str, Any], response: Response, db: Session = Depen
         db.add(user)
         db.commit()
 
-    db.delete(record)
+    # Single-use guarantee: erase all pending OTP codes for this email on success.
+    db.execute(
+        delete(OtpCode).where(OtpCode.email == email).execution_options(synchronize_session=False)
+    )
     db.commit()
 
     token = create_token(user.id)
@@ -180,8 +320,8 @@ def verify_code(payload: dict[str, Any], response: Response, db: Session = Depen
         token,
         max_age=SESSION_DAYS * 86400,
         httponly=True,
-        samesite="lax",
-        secure=FRONTEND_URL.startswith("https"),
+        samesite=COOKIE_SAMESITE,
+        secure=COOKIE_SECURE,
         path="/",
     )
     return {"user": {"id": user.id, "email": user.email}}
@@ -189,8 +329,8 @@ def verify_code(payload: dict[str, Any], response: Response, db: Session = Depen
 
 @app.post("/api/auth/logout")
 def logout(response: Response) -> dict[str, bool]:
-    response.delete_cookie(SESSION_COOKIE, path="/")
-    response.delete_cookie("citebolt_session", path="/")
+    response.delete_cookie(SESSION_COOKIE, path="/", samesite=COOKIE_SAMESITE, secure=COOKIE_SECURE)
+    response.delete_cookie("citebolt_session", path="/", samesite=COOKIE_SAMESITE, secure=COOKIE_SECURE)
     return {"ok": True}
 
 
@@ -220,6 +360,7 @@ def me(user: User | None = Depends(get_optional_user), db: Session = Depends(get
             "runs_today": today,
             "daily_limit": DAILY_RUN_LIMIT,
             "runs_left": max(0, DAILY_RUN_LIMIT - today),
+            "is_privileged": is_privileged_user(user.email),
         }
     }
 
@@ -232,7 +373,7 @@ def _run_payload(run: Run, full: bool = False) -> dict[str, Any]:
     current_section_title = None
     if outline_data and isinstance(outline_data, list):
         total_sections = len(outline_data)
-        completed_sections = sum(1 for s in outline_data if s.get("completed"))
+        completed_sections = min(total_sections, sum(1 for s in outline_data if s.get("completed")))
         for s in outline_data:
             if not s.get("completed"):
                 current_section_title = s.get("title") or s.get("heading")
@@ -270,7 +411,9 @@ def _run_payload(run: Run, full: bool = False) -> dict[str, Any]:
         "front_matter": json.loads(run.front_matter_json) if getattr(run, "front_matter_json", None) else None,
         "created_at": _format_utc_iso(run.created_at),
         "completed_at": _format_utc_iso(run.completed_at),
-        "error_message": run.error_message,
+        "error_message": sanitize_error_text(run.error_message)
+        if (run.status == "failed" and run.error_message)
+        else run.error_message,
     }
     if full:
         try:
@@ -285,9 +428,50 @@ def _run_payload(run: Run, full: bool = False) -> dict[str, Any]:
 
 def _owned_run(run_id: str, user: User, db: Session) -> Run:
     run = db.get(Run, run_id)
-    if run is None or (run.user_id and run.user_id != user.id):
+    if run is None or not run.user_id or run.user_id != user.id:
         raise HTTPException(status_code=404, detail="Run not found.")
     return run
+
+
+def _validate_outline_payload(outline: Any, *, max_sections: int = MAX_OUTLINE_SECTIONS) -> list[dict[str, Any]]:
+    if not isinstance(outline, list) or len(outline) == 0:
+        raise HTTPException(status_code=400, detail="Outline must be a non-empty list of sections.")
+    if len(outline) > max_sections:
+        raise HTTPException(status_code=400, detail=f"Outline cannot exceed {max_sections} sections.")
+    cleaned: list[dict[str, Any]] = []
+    for item in outline:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail="Each outline entry must be an object.")
+        title = str(item.get("title") or "").strip()
+        if not title or len(title) > 200:
+            raise HTTPException(status_code=400, detail="Outline section titles must be 1 to 200 characters.")
+        try:
+            level = int(item.get("level", 1))
+        except (TypeError, ValueError):
+            level = 1
+        if level not in {1, 2, 3}:
+            level = 1
+        entry = {**item, "title": title, "level": level}
+        if "target_words" in item and item["target_words"] is not None:
+            try:
+                tw = int(item["target_words"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid target_words in outline.")
+            entry["target_words"] = max(0, min(5000, tw))
+        cleaned.append(entry)
+    return cleaned
+
+
+def _validate_front_matter_payload(fm: Any) -> dict[str, Any]:
+    if not isinstance(fm, dict):
+        raise HTTPException(status_code=400, detail="front_matter must be an object.")
+    if len(json.dumps(fm, ensure_ascii=False)) > MAX_FRONT_MATTER_BYTES:
+        raise HTTPException(status_code=400, detail="front_matter exceeds maximum allowed size.")
+    members = fm.get("teamMembers")
+    if members is not None:
+        if not isinstance(members, list) or len(members) > 20:
+            raise HTTPException(status_code=400, detail="teamMembers must be a list of at most 20 entries.")
+    return fm
 
 
 @app.get("/api/runs")
@@ -327,6 +511,45 @@ def start_research(
     if report_type not in REPORT_TYPES:
         raise HTTPException(status_code=400, detail="Pick a supported report type.")
 
+    privileged = is_privileged_user(user.email)
+
+    template_outline = payload.get("template_outline") or payload.get("outline")
+    front_matter = payload.get("front_matter")
+    if template_outline is not None:
+        template_outline = _validate_outline_payload(template_outline, max_sections=MAX_OUTLINE_SECTIONS)
+    if front_matter is not None:
+        front_matter = _validate_front_matter_payload(front_matter)
+    is_college_submission = (
+        isinstance(template_outline, list) and len(template_outline) > MAX_PUBLIC_TEMPLATE_SECTIONS
+    ) or (
+        isinstance(front_matter, dict)
+        and any(
+            front_matter.get(k)
+            for k in ("teamMembers", "university", "department", "useCiteboltPreset")
+        )
+    )
+    if not privileged and not ENABLE_COLLEGE_TEMPLATE and is_college_submission:
+        raise HTTPException(
+            status_code=403,
+            detail="The college report template is disabled for public accounts.",
+        )
+
+    if isinstance(front_matter, dict) and not ENABLE_CITEBOLT_PRESET:
+        front_matter = {**front_matter, "useCiteboltPreset": False}
+
+    length = str(payload.get("length") or "standard").strip().lower()
+    if length not in {"short", "standard", "long"}:
+        length = "standard"
+    if not privileged and not ALLOW_PUBLIC_LONG_REPORTS and length == "long":
+        length = "standard"
+
+    raw_target = int(
+        payload.get("targetWords")
+        or payload.get("target_words")
+        or (1800 if length == "short" else 8500 if length == "long" else 4000)
+    )
+    target_words = min(raw_target, 4000) if (not privileged and not ALLOW_PUBLIC_LONG_REPORTS) else raw_target
+
     day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     today = db.scalar(
         select(func.count(Run.id)).where(Run.user_id == user.id, Run.created_at >= day_start)
@@ -337,16 +560,15 @@ def start_research(
             detail=f"You've reached the limit of {DAILY_RUN_LIMIT} runs today. Try again tomorrow.",
         )
 
-    length = str(payload.get("length") or "standard").strip().lower()
-    if length not in {"short", "standard", "long"}:
-        length = "standard"
-    target_words = int(
-        payload.get("targetWords")
-        or payload.get("target_words")
-        or (1800 if length == "short" else 8500 if length == "long" else 4000)
+    run_id = new_id()
+    ok, limit_status, limit_detail = try_reserve_run(
+        run_id,
+        user.id,
+        max_per_user=MAX_ACTIVE_RUNS_PER_USER,
+        max_global=MAX_CONCURRENT_RUNS,
     )
-    template_outline = payload.get("template_outline") or payload.get("outline")
-    front_matter = payload.get("front_matter")
+    if not ok:
+        raise HTTPException(status_code=limit_status, detail=limit_detail)
 
     outline_json = (
         json.dumps(template_outline, ensure_ascii=False)
@@ -363,7 +585,7 @@ def start_research(
         report_type = "template"
 
     run = Run(
-        id=new_id(),
+        id=run_id,
         user_id=user.id,
         topic=topic,
         report_type=report_type,
@@ -375,8 +597,12 @@ def start_research(
         front_matter_json=front_matter_json,
         created_at=datetime.now(timezone.utc),
     )
-    db.add(run)
-    db.commit()
+    try:
+        db.add(run)
+        db.commit()
+    except Exception:
+        release_reservation(run_id)
+        raise
 
     initial_state = {
         "run_id": run.id,
@@ -396,7 +622,7 @@ def start_research(
         "started_at_ts": time.time(),
     }
 
-    start_run(run.id, initial_state, _run_finalise)
+    start_run(run.id, initial_state, _run_finalise, user_id=user.id)
     return {"run_id": run.id}
 
 
@@ -417,7 +643,7 @@ def maybe_send_run_complete_email(session: Session, row: Run, prev_status: str |
         if not user or not user.email:
             return False
         settings = session.get(UserSettings, row.user_id)
-        notify_enabled = bool(settings.notify_on_complete) if settings is not None else True
+        notify_enabled = bool(settings.notify_on_complete) if settings is not None else False
         if not notify_enabled:
             return False
         with _notified_runs_lock:
@@ -499,8 +725,9 @@ def _run_finalise(run_id: str, state: dict[str, Any], cancelled: bool) -> None:
             row.completed_at = now
         else:
             errors = state.get("errors") or []
+            raw_err = state.get("error_message") or (errors[-1].get("error") if errors else None)
             row.status = "failed"
-            row.error_message = str(errors[-1].get("error")) if errors else "No report was produced."
+            row.error_message = sanitize_error_text(str(raw_err)) if raw_err else "No report was produced. [ERR_RUN_FAILED]"
             row.completed_at = now
         session.commit()
         maybe_send_run_complete_email(session, row, prev_status)
@@ -519,12 +746,27 @@ def resume_run(
     if not (status_lower.startswith("pause") or status_lower == "failed"):
         raise HTTPException(status_code=400, detail="Only paused or failed runs can be resumed.")
 
-    run.status = "running"
-    run.error_message = None
-    db.commit()
+    ok, limit_status, limit_detail = try_reserve_run(
+        run.id,
+        user.id,
+        max_per_user=MAX_ACTIVE_RUNS_PER_USER,
+        max_global=MAX_CONCURRENT_RUNS,
+    )
+    if not ok:
+        raise HTTPException(status_code=limit_status, detail=limit_detail)
+
+    try:
+        run.status = "running"
+        run.error_message = None
+        db.commit()
+    except Exception:
+        release_reservation(run.id)
+        raise
 
     outline = json.loads(run.outline_json) if run.outline_json else None
     front_matter = json.loads(run.front_matter_json) if run.front_matter_json else None
+    if isinstance(front_matter, dict) and not ENABLE_CITEBOLT_PRESET:
+        front_matter = {**front_matter, "useCiteboltPreset": False}
     try:
         sources = json.loads(run.sources_json or "[]")
     except Exception:
@@ -548,7 +790,7 @@ def resume_run(
         "started_at_ts": time.time(),
     }
 
-    start_run(run.id, resume_state, _run_finalise)
+    start_run(run.id, resume_state, _run_finalise, user_id=user.id)
     return {"resumed": True, "run_id": run.id}
 
 
@@ -625,7 +867,8 @@ def finalise_run_endpoint(
     try:
         return finalise_run_from_sections(run.id, session=db)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to finalise run: {exc}")
+        logger.exception("Failed to finalise run %s", run_id)
+        raise HTTPException(status_code=400, detail="Failed to finalise run. [ERR_FINALISE]") from exc
 
 
 @app.post("/api/runs/{run_id}/retry")
@@ -668,7 +911,7 @@ def stream_run(
                     }
                 )
             elif run.error_message:
-                yield _sse({"type": "error", "message": run.error_message})
+                yield _sse({"type": "error", "message": sanitize_error_text(run.error_message)})
             yield _sse({"type": "end"})
             return
 
@@ -745,7 +988,7 @@ def export_run(
             media = "text/markdown; charset=utf-8"
     except Exception as exc:
         logger.error("Export failed for run %s (format=%s): %s", run_id, format, exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Export failed: {exc}") from exc
+        raise HTTPException(status_code=500, detail="Export failed. Please try again later. [ERR_EXPORT]") from exc
 
     stem = _slug(report_title or f"report-{run.id[:8]}")
     return Response(
@@ -775,8 +1018,10 @@ async def extract_pdf(request: Request, user: User = Depends(get_current_user)) 
             if not text:
                 raise HTTPException(status_code=422, detail="scan_no_text")
             return {"text": text}
+        except HTTPException:
+            raise
         except Exception as exc:
-            logger.warning("DOCX extraction failed: %s", exc)
+            logger.warning("DOCX extraction failed: %s", type(exc).__name__)
             raise HTTPException(status_code=422, detail="Couldn't read text from that document.") from exc
 
     if not data.startswith(b"%PDF"):
@@ -788,10 +1033,17 @@ async def extract_pdf(request: Request, user: User = Depends(get_current_user)) 
         from pypdf import PdfReader
 
         reader = PdfReader(io.BytesIO(data))
+        if len(reader.pages) > MAX_PDF_PAGES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"PDF exceeds the {MAX_PDF_PAGES}-page limit.",
+            )
         pages = [page.extract_text() or "" for page in reader.pages]
         text = "\n\n".join(page.strip() for page in pages if page and page.strip()).strip()
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.warning("PDF extraction failed: %s", exc)
+        logger.warning("PDF extraction failed: %s", type(exc).__name__)
         raise HTTPException(status_code=422, detail="Couldn't read text from that PDF.") from exc
 
     if not text:
@@ -839,9 +1091,7 @@ def save_template(
     name = str(payload.get("name") or "").strip()
     if not name or len(name) > 100:
         raise HTTPException(status_code=400, detail="Template name is required (max 100 characters).")
-    outline = payload.get("outline")
-    if not isinstance(outline, list) or len(outline) == 0:
-        raise HTTPException(status_code=400, detail="Outline must be a non-empty list of sections.")
+    outline = _validate_outline_payload(payload.get("outline"), max_sections=MAX_OUTLINE_SECTIONS)
 
     tmpl = Template(
         id=new_id(),
@@ -926,6 +1176,134 @@ def update_settings(
     return _settings_payload(settings)
 
 
+# --- privacy: export & full account deletion ---------------------------
+@app.get("/api/account/export")
+def export_my_data(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Download all personal data stored for the signed-in user as JSON."""
+    settings = db.get(UserSettings, user.id)
+    runs = db.scalars(
+        select(Run).where(Run.user_id == user.id).order_by(Run.created_at.desc())
+    ).all()
+    templates = db.scalars(
+        select(Template).where(Template.user_id == user.id).order_by(Template.created_at.desc())
+    ).all()
+    contacts = db.scalars(
+        select(ContactMessage).where(
+            or_(ContactMessage.user_id == user.id, ContactMessage.email == user.email)
+        ).order_by(ContactMessage.created_at.desc())
+    ).all()
+
+    bundle = {
+        "exported_at": _format_utc_iso(datetime.now(timezone.utc)),
+        "user": {
+            "id": user.id,
+            "email": user.email,
+            "created_at": _format_utc_iso(user.created_at),
+        },
+        "settings": _settings_payload(settings) if settings else None,
+        "runs": [
+            {
+                "id": r.id,
+                "topic": r.topic,
+                "title": r.title,
+                "report_type": r.report_type,
+                "status": r.status,
+                "length": r.length,
+                "target_words": r.target_words,
+                "context": r.context,
+                "outline": json.loads(r.outline_json) if r.outline_json else None,
+                "front_matter": json.loads(r.front_matter_json) if r.front_matter_json else None,
+                "report_markdown": r.report_markdown,
+                "sources": json.loads(r.sources_json) if r.sources_json else [],
+                "word_count": r.word_count,
+                "token_count": r.token_count,
+                "created_at": _format_utc_iso(r.created_at),
+                "completed_at": _format_utc_iso(r.completed_at),
+            }
+            for r in runs
+        ],
+        "templates": [
+            {
+                "id": t.id,
+                "name": t.name,
+                "outline": json.loads(t.outline_json) if t.outline_json else [],
+                "created_at": _format_utc_iso(t.created_at),
+            }
+            for t in templates
+        ],
+        "contact_messages": [
+            {
+                "id": m.id,
+                "name": m.name,
+                "email": m.email,
+                "subject": m.subject,
+                "message": m.message,
+                "created_at": _format_utc_iso(m.created_at),
+            }
+            for m in contacts
+        ],
+    }
+    raw_bytes = json.dumps(bundle, indent=2, ensure_ascii=False).encode("utf-8")
+    return Response(
+        content=raw_bytes,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="citebolt-my-data.json"'},
+    )
+
+
+@app.delete("/api/account")
+def delete_my_account(
+    response: Response,
+    payload: dict[str, Any] = Body(default={}),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Permanently delete the user account and all associated data."""
+    if str((payload or {}).get("confirm") or "").strip().upper() != "DELETE":
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm account deletion by sending confirm='DELETE'.",
+        )
+
+    user_runs = db.scalars(select(Run).where(Run.user_id == user.id)).all()
+    for r in user_runs:
+        if r.status == "running":
+            cancel_run(r.id)
+        db.delete(r)
+
+    user_templates = db.scalars(select(Template).where(Template.user_id == user.id)).all()
+    for t in user_templates:
+        db.delete(t)
+
+    settings = db.get(UserSettings, user.id)
+    if settings is not None:
+        db.delete(settings)
+
+    otp_res = db.execute(
+        delete(OtpCode).where(OtpCode.email == user.email).execution_options(synchronize_session=False)
+    )
+    msg_res = db.execute(
+        delete(ContactMessage)
+        .where(or_(ContactMessage.user_id == user.id, ContactMessage.email == user.email))
+        .execution_options(synchronize_session=False)
+    )
+    db.delete(user)
+    db.commit()
+
+    response.delete_cookie(SESSION_COOKIE, path="/", samesite=COOKIE_SAMESITE, secure=COOKIE_SECURE)
+    response.delete_cookie("citebolt_session", path="/", samesite=COOKIE_SAMESITE, secure=COOKIE_SECURE)
+    return {
+        "deleted": True,
+        "runs_deleted": len(user_runs),
+        "templates_deleted": len(user_templates),
+        "otp_codes_deleted": int(otp_res.rowcount or 0),
+        "contact_messages_deleted": int(msg_res.rowcount or 0),
+    }
+
+
 # --- contact -----------------------------------------------------------
 @app.post("/api/contact")
 def contact(
@@ -974,6 +1352,23 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error. [ERR_INTERNAL]", "error_code": "ERR_INTERNAL"},
+    )
+
+
 @app.get("/api/config")
 def public_config() -> dict[str, Any]:
-    return {"support_email": SUPPORT_EMAIL}
+    return {
+        "support_email": SUPPORT_EMAIL,
+        "enable_citebolt_preset": ENABLE_CITEBOLT_PRESET,
+        "enable_college_template": ENABLE_COLLEGE_TEMPLATE,
+        "allow_public_long_reports": ALLOW_PUBLIC_LONG_REPORTS,
+        "daily_run_limit": DAILY_RUN_LIMIT,
+        "max_public_template_sections": MAX_PUBLIC_TEMPLATE_SECTIONS,
+        "run_retention_days": RUN_RETENTION_DAYS,
+    }

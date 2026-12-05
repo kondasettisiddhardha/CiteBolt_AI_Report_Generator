@@ -1,4 +1,7 @@
-const RAW_BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? "";
+const RAW_BASE =
+  (import.meta.env.VITE_API_BASE as string | undefined) ??
+  (import.meta.env.VITE_API_URL as string | undefined) ??
+  "";
 
 /** API origin. Empty string means "same origin" (the Vite dev proxy). */
 export const API_BASE = RAW_BASE.replace(/\/$/, "");
@@ -15,7 +18,15 @@ export class ApiError extends Error {
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
-  if (init.body && !headers.has("Content-Type") && !(init.body instanceof Blob)) {
+  if (!headers.has("X-Requested-With")) {
+    headers.set("X-Requested-With", "XMLHttpRequest");
+  }
+  if (
+    init.body &&
+    !headers.has("Content-Type") &&
+    !(init.body instanceof Blob) &&
+    !(init.body instanceof FormData)
+  ) {
     headers.set("Content-Type", "application/json");
   }
 

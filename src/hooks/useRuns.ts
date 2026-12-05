@@ -41,7 +41,8 @@ export function useRuns(options?: RunListOptions) {
   const [runs, setRuns] = useState<RunItem[]>([]);
   const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState<string | null>(null);
-  const refresh = useCallback(() => setRuns((current) => current.map((r) => ({ ...r }))), []);
+  const [reloadTick, setReloadTick] = useState(0);
+  const refresh = useCallback(() => setReloadTick((tick) => tick + 1), []);
 
   useEffect(() => {
     if (!enabled) {
@@ -88,7 +89,7 @@ export function useRuns(options?: RunListOptions) {
     return () => {
       cancelled = true;
     };
-  }, [limit, query, enabled, refresh]);
+  }, [limit, query, enabled, reloadTick]);
 
   return { runs, loading, error, refresh };
 }

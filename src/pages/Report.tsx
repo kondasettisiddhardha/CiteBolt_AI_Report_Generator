@@ -524,11 +524,13 @@ export default function Report() {
                       </a>
                     );
                   }
+                  const safeHref =
+                    href && /^(https?:\/\/|#|\/)/i.test(href.trim()) ? href.trim() : "#";
                   return (
                     <a
-                      href={href}
+                      href={safeHref}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noreferrer noopener"
                       className="text-accent underline underline-offset-2 hover:opacity-80"
                     >
                       {children}
@@ -556,14 +558,18 @@ export default function Report() {
                     >
                       <div className="flex items-baseline gap-2">
                         <span className="font-bold text-accent">[{num}]</span>
-                        <a
-                          href={source.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="font-semibold text-fg hover:text-accent hover:underline"
-                        >
-                          {source.title}
-                        </a>
+                        {source.url ? (
+                          <a
+                            href={source.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-semibold text-fg hover:text-accent hover:underline"
+                          >
+                            {source.title}
+                          </a>
+                        ) : (
+                          <span className="font-semibold text-fg">{source.title}</span>
+                        )}
                         {source.domain && (
                           <span className="text-xs text-muted">— {source.domain}</span>
                         )}

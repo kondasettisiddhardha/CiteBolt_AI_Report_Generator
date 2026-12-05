@@ -4,6 +4,7 @@ import { Trash2, Edit3, Search } from "lucide-react";
 import { useState, useEffect } from "react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { useConfirm } from "@/components/ConfirmDialog";
 import type { RunItem } from "@/hooks/useRuns";
 import RunCard from "@/components/RunCard";
 import { useNavigate } from "react-router-dom";
@@ -12,6 +13,7 @@ export default function Runs() {
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const { runs, loading, error, refresh } = useRuns({ limit: 100, query });
+  const { confirm, prompt } = useConfirm();
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -20,7 +22,14 @@ export default function Runs() {
   }, [search]);
 
   async function remove(run: RunItem) {
-    if (!window.confirm(`Delete “${run.topic}”?`)) return;
+    const runTitle = run.title?.trim() || run.topic;
+    const confirmed = await confirm({
+      title: "Delete run?",
+      message: `Delete “${runTitle}”? This cannot be undone.`,
+      confirmLabel: "Delete",
+      tone: "danger",
+    });
+    if (!confirmed) return;
     try {
       await api(`/api/runs/${run.id}`, { method: "DELETE" });
       toast.success("Run deleted");
@@ -31,7 +40,13 @@ export default function Runs() {
   }
 
   async function rename(run: RunItem) {
-    const next = window.prompt("Rename this run", run.topic);
+    const next = await prompt({
+      title: "Rename run",
+      message: "Enter a new title for this run.",
+      confirmLabel: "Rename",
+      defaultValue: run.topic,
+      inputLabel: "Run title",
+    });
     if (!next || next.trim() === run.topic) return;
     try {
       await api(`/api/runs/${run.id}`, {

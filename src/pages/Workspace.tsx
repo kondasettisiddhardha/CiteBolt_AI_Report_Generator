@@ -3,15 +3,24 @@ import RunCard from "@/components/RunCard";
 import { Plus, Rss } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { api } from "@/lib/api";
+import { useConfirm } from "@/components/ConfirmDialog";
 import { toast } from "sonner";
 import type { RunItem } from "@/hooks/useRuns";
 
 export default function Workspace() {
   const navigate = useNavigate();
   const { runs, loading, error, refresh } = useRuns({ limit: 5 });
+  const { confirm } = useConfirm();
 
   async function remove(run: RunItem) {
-    if (!window.confirm(`Delete “${run.topic}”?`)) return;
+    const runTitle = run.title?.trim() || run.topic;
+    const confirmed = await confirm({
+      title: "Delete run?",
+      message: `Delete “${runTitle}”? This cannot be undone.`,
+      confirmLabel: "Delete",
+      tone: "danger",
+    });
+    if (!confirmed) return;
     try {
       await api(`/api/runs/${run.id}`, { method: "DELETE" });
       toast.success("Run deleted");

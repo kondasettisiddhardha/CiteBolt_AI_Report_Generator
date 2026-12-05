@@ -13,7 +13,8 @@ import {
   AlertCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { API_BASE, api } from "@/lib/api";
+import { useConfirm } from "@/components/ConfirmDialog";
 
 export interface OutlineSection {
   level: 1 | 2 | 3;
@@ -45,6 +46,7 @@ export default function OutlineEditor({
   const [outline, setOutline] = useState<OutlineSection[]>(initialOutline);
   const [docTitle, setDocTitle] = useState(initialTitle);
   const [savedTemplates, setSavedTemplates] = useState<SavedTemplate[]>([]);
+  const { confirm } = useConfirm();
   const [selectedTemplateId, setSelectedTemplateId] = useState("");
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [templateName, setTemplateName] = useState("");
@@ -81,8 +83,9 @@ export default function OutlineEditor({
     formData.append("file", file);
 
     try {
-      const res = await fetch("/api/templates/outline", {
+      const res = await fetch(`${API_BASE}/api/templates/outline`, {
         method: "POST",
+        headers: { "X-Requested-With": "XMLHttpRequest" },
         body: formData,
         credentials: "include",
       });
@@ -157,6 +160,26 @@ export default function OutlineEditor({
     }
   };
 
+  const handleDeleteSelectedTemplate = async () => {
+    const tmpl = savedTemplates.find((t) => t.id === selectedTemplateId);
+    if (!tmpl) return;
+    const confirmed = await confirm({
+      title: "Delete template?",
+      message: `Delete “${tmpl.name}”? This cannot be undone.`,
+      confirmLabel: "Delete",
+      tone: "danger",
+    });
+    if (!confirmed) return;
+    try {
+      await api(`/api/templates/${tmpl.id}`, { method: "DELETE" });
+      setSavedTemplates((prev) => prev.filter((t) => t.id !== tmpl.id));
+      setSelectedTemplateId("");
+      toast.success(`Deleted template "${tmpl.name}"`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not delete template.");
+    }
+  };
+
   const updateSection = (idx: number, patch: Partial<OutlineSection>) => {
     setOutline((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
     setConfirmed(false);
@@ -228,6 +251,17 @@ export default function OutlineEditor({
                 </option>
               ))}
             </select>
+            {selectedTemplateId && (
+              <button
+                type="button"
+                onClick={() => void handleDeleteSelectedTemplate()}
+                aria-label="Delete selected template"
+                title="Delete selected template"
+                className="rounded-lg border border-line bg-bg p-1 text-muted transition-colors hover:border-red-300 hover:text-red-500"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         )}
       </div>

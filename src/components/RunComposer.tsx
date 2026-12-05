@@ -14,6 +14,7 @@ import { API_BASE } from "@/lib/api";
 import { extractPdfInBrowser, extractPdfOnServer } from "@/lib/pdf";
 import { loadDraft, saveDraft } from "@/lib/session";
 import { useAuth } from "@/hooks/useAuth";
+import { usePublicConfig } from "@/lib/config";
 import TemplatePanel, {
   type OutlineSection,
   type CollegeFrontMatter,
@@ -121,6 +122,9 @@ export default function RunComposer({
   onStart,
 }: RunComposerProps) {
   const { user } = useAuth();
+  const publicConfig = usePublicConfig();
+  const canUseLong = publicConfig.allow_public_long_reports || Boolean(user?.is_privileged);
+  const canUseCollege = publicConfig.enable_college_template || Boolean(user?.is_privileged);
   const [searchParams, setSearchParams] = useSearchParams();
   const collegeParam = searchParams.get("template") === "college";
   const initialDraft = useMemo(() => loadDraft(), []);
@@ -202,6 +206,26 @@ export default function RunComposer({
   const hasTemplate = Boolean(templateOutline && templateOutline.length > 0);
 
   useEffect(() => {
+    if (!canUseLong && length === "long") {
+      setLength("standard");
+    }
+  }, [canUseLong, length]);
+
+  useEffect(() => {
+    if (!canUseCollege) {
+      if (isCollegeActive) {
+        setIsCollegeActive(false);
+        setTemplateOutline(undefined);
+        setFrontMatter(undefined);
+        setTemplateName(undefined);
+      }
+      if (searchParams.get("template") === "college") {
+        const next = new URLSearchParams(searchParams);
+        next.delete("template");
+        setSearchParams(next, { replace: true });
+      }
+      return;
+    }
     if (searchParams.get("template") === "college" && !isCollegeActive) {
       const scaled = scaleOutlineWords(COLLEGE_OUTLINE_TEMPLATE, targetWords);
       setTemplateOutline(scaled);
@@ -216,7 +240,7 @@ export default function RunComposer({
       });
       setIsCollegeActive(true);
     }
-  }, [searchParams, targetWords, isCollegeActive, topic, isTitleManuallyEdited, cachedCollegeFrontMatter]);
+  }, [canUseCollege, searchParams, setSearchParams, targetWords, isCollegeActive, topic, isTitleManuallyEdited, cachedCollegeFrontMatter]);
 
   // Save draft state across steps / session
   useEffect(() => {
@@ -277,6 +301,7 @@ export default function RunComposer({
               "Content-Type":
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
               "X-Filename": encodeURIComponent(file.name),
+              "X-Requested-With": "XMLHttpRequest",
             },
             body: await file.arrayBuffer(),
           });
@@ -340,7 +365,7 @@ export default function RunComposer({
   };
 
   // Daily runs left logic
-  const dailyLimit = user?.daily_limit ?? 10;
+  const dailyLimit = user?.daily_limit ?? publicConfig.daily_run_limit ?? 3;
   const runsToday = user?.runs_today ?? 0;
   const runsLeft = user?.runs_left ?? Math.max(0, dailyLimit - runsToday);
 
@@ -369,9 +394,9 @@ export default function RunComposer({
     if (hasTemplate) {
       const sectionCount = templateOutline?.length || 10;
       if (isCollegeActive || sectionCount >= 80) {
-        if (length === "short") return { tokens: 35000, label: "~35,000 tokens", isHigh: false };
-        if (length === "standard") return { tokens: 75000, label: "~75,000 tokens", isHigh: false };
-        return { tokens: 160000, label: "~140,000 – 180,000 tokens", isHigh: true };
+        if (length === "short") return { tokens: 50000, label: "~50,000 tokens", isHigh: false };
+        if (length === "standard") return { tokens: 100000, label: "~100,000 tokens", isHigh: true };
+        return { tokens: 100000, label: "~100,000 tokens", isHigh: true };
       }
       return {
         tokens: Math.round(sectionCount * 1200),
@@ -585,13 +610,18 @@ export default function RunComposer({
           <div className="space-y-2">
             <label className="block text-sm font-semibold text-fg">Target length</label>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 items-stretch">
-              {LENGTH_OPTIONS.map((opt) => (
+              {LENGTH_OPTIONS.map((opt) => {
+                const disabledLong = opt.value === "long" && !canUseLong;
+                return (
                 <button
                   key={opt.value}
                   type="button"
-                  onClick={() => setLength(opt.value)}
+                  disabled={disabledLong}
+                  onClick={() => !disabledLong && setLength(opt.value)}
                   className={`flex flex-col justify-between h-full rounded-lg border p-3.5 text-left transition ${
-                    length === opt.value
+                    disabledLong
+                      ? "cursor-not-allowed border-line bg-surface/50 opacity-50"
+                      : length === opt.value
                       ? "border-accent bg-accent/5 ring-1 ring-accent"
                       : "border-line bg-surface hover:border-line-strong"
                   }`}
@@ -601,10 +631,13 @@ export default function RunComposer({
                       <span className="text-sm font-semibold text-fg">{opt.label}</span>
                       <span className="font-mono text-xs text-muted">{opt.pages}</span>
                     </div>
-                    <p className="mt-1 text-xs text-muted leading-relaxed">{opt.words}</p>
+                    <p className="mt-1 text-xs text-muted leading-relaxed">
+                      {disabledLong ? "Disabled for public accounts" : opt.words}
+                    </p>
                   </div>
                 </button>
-              ))}
+                );
+              })}
             </div>
           </div>
 

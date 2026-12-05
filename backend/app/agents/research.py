@@ -6,7 +6,9 @@ the agent falls back to DuckDuckGo. Every search is retried before giving up.
 """
 
 import logging
+import re
 import time
+from collections import Counter
 from typing import Any
 
 import httpx
@@ -177,7 +179,7 @@ def _verify_sources(sources: list[dict[str, str]]) -> list[dict[str, str]]:
         if ok:
             verified.append(source)
         else:
-            logger.info("Dropping unreachable source: %s", source["url"])
+            logger.debug("Dropping unreachable source: %s", source["url"])
 
     if verified:
         return verified
@@ -186,21 +188,184 @@ def _verify_sources(sources: list[dict[str, str]]) -> list[dict[str, str]]:
     return sources
 
 
+_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "into", "onto", "upon", "about",
+    "what", "which", "when", "where", "who", "whom", "whose", "how", "why", "are", "was",
+    "were", "been", "being", "have", "has", "had", "does", "did", "doing", "will", "would",
+    "could", "should", "can", "may", "might", "must", "shall", "not", "but", "nor", "yet",
+    "only", "also", "very", "more", "most", "some", "many", "much", "such", "than", "then",
+    "there", "their", "them", "they", "she", "her", "his", "him", "its", "our", "out",
+    "all", "any", "each", "both", "few", "other", "another", "one", "two", "three",
+    "essay", "personal", "article", "poem", "poetry", "memoir", "story", "paper", "report",
+    "brief", "summary", "summarize", "analyse", "analyze", "analysis", "write", "draft",
+    "review", "document", "uploaded", "upload", "user", "file", "pdf", "docx", "txt",
+    "text", "arxiv", "survey", "study", "overview", "using", "based", "key", "findings",
+    "themes", "theme", "main", "core", "literature", "research", "introduction",
+}
+
+
+def extract_uploaded_sources(context: str) -> list[dict[str, Any]]:
+    """Parse uploaded document blocks ('--- filename ---\\n...') into source entries listed first."""
+    raw = (context or "").strip()
+    if not raw:
+        return []
+
+    header_re = re.compile(r"(?:^|\n)---\s+([^\n]+?)\s+---\s*\n")
+    matches = list(header_re.finditer(raw))
+    uploaded: list[dict[str, Any]] = []
+
+    if not matches:
+        uploaded.append(
+            {
+                "title": "Uploaded document (uploaded by user)",
+                "filename": "uploaded_document",
+                "url": "",
+                "domain": "uploaded by user",
+                "is_uploaded": True,
+                "uploaded_by_user": True,
+                "content": raw[:4000],
+            }
+        )
+        return uploaded
+
+    preamble = raw[: matches[0].start()].strip()
+    if preamble:
+        uploaded.append(
+            {
+                "title": "User-supplied background notes (uploaded by user)",
+                "filename": "background_notes",
+                "url": "",
+                "domain": "uploaded by user",
+                "is_uploaded": True,
+                "uploaded_by_user": True,
+                "content": preamble[:4000],
+            }
+        )
+
+    for idx, match in enumerate(matches):
+        filename = match.group(1).strip()
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+        body = raw[start:end].strip()
+        if not body:
+            continue
+        uploaded.append(
+            {
+                "title": f"{filename} (uploaded by user)" if "uploaded by user" not in filename.lower() else filename,
+                "filename": filename,
+                "url": "",
+                "domain": "uploaded by user",
+                "is_uploaded": True,
+                "uploaded_by_user": True,
+                "content": body[:4000],
+            }
+        )
+    return uploaded
+
+
+def _meaningful_terms(text: str, *, min_len: int = 3, top_n: int | None = None) -> list[str]:
+    words = [
+        w.lower()
+        for w in re.findall(r"[A-Za-z][A-Za-z'-]{2,}", text or "")
+        if len(w) >= min_len and w.lower() not in _STOPWORDS
+    ]
+    if top_n is None:
+        return list(dict.fromkeys(words))
+    counts = Counter(words)
+    return [term for term, _ in counts.most_common(top_n)]
+
+
+def filter_relevant_web_sources(
+    sources: list[dict[str, Any]],
+    topic: str,
+    context: str = "",
+) -> list[dict[str, Any]]:
+    """Drop web results that share no meaningful terms with the topic and uploaded text."""
+    topic_terms = set(_meaningful_terms(topic, min_len=3))
+    # Salient terms from uploaded text (title/lead + most frequent terms)
+    lead_terms = _meaningful_terms((context or "")[:1500], min_len=4, top_n=20)
+    freq_terms = _meaningful_terms((context or "")[:6000], min_len=4, top_n=30)
+    context_terms = set(lead_terms) | set(freq_terms)
+
+    if not topic_terms and not context_terms:
+        return []
+
+    kept: list[dict[str, Any]] = []
+    for src in sources:
+        if src.get("is_uploaded") or src.get("uploaded_by_user"):
+            kept.append(src)
+            continue
+        blob = f"{src.get('title', '')} {src.get('content', '')}".lower()
+        blob_words = set(re.findall(r"[a-z][a-z'-]{2,}", blob))
+
+        topic_hits = sum(1 for t in topic_terms if t in blob_words)
+        context_hits = sum(1 for t in context_terms if t in blob_words)
+
+        if topic_terms and context_terms:
+            is_rel = (topic_hits >= 1) or (context_hits >= 2)
+        elif topic_terms:
+            req = 1 if len(topic_terms) <= 2 else 1
+            is_rel = topic_hits >= req
+        else:
+            req = 1 if len(context_terms) <= 2 else 2
+            is_rel = context_hits >= req
+
+        if is_rel:
+            kept.append(src)
+        else:
+            logger.debug("Dropped off-topic web source: %s", src.get("title", ""))
+
+    return kept
+
+
+def build_clean_search_query(topic: str, context: str = "") -> str:
+    """Build a search query from topic and salient uploaded-text terms without forcing academic suffixes."""
+    topic_terms = _meaningful_terms(topic, min_len=3)
+    if len(topic_terms) >= 2:
+        return topic.strip()
+    ctx_terms = _meaningful_terms((context or "")[:4000], min_len=4, top_n=6)
+    combined = list(dict.fromkeys(topic_terms + ctx_terms))
+    return " ".join(combined[:8]) if combined else topic.strip()
+
+
 def research_node(state: dict[str, Any]) -> dict[str, Any]:
-    """Collect sources and append them to the shared state."""
+    """Collect uploaded and relevant web sources and store them in shared state."""
     topic = state.get("topic", "")
+    context = state.get("context", "") or ""
     if not topic:
         raise ValueError("Research Agent requires a topic")
 
-    raw_sources = _collect_sources(topic)
+    uploaded_sources = extract_uploaded_sources(context)
+    query = build_clean_search_query(topic, context)
+
+    web_sources: list[dict[str, Any]] = []
+    try:
+        raw_sources = _collect_sources(query)
+        web_sources = filter_relevant_web_sources(raw_sources, topic, context)
+    except Exception as exc:
+        logger.warning("Web source search failed: %s", exc)
+        if not uploaded_sources:
+            raise
+
+    combined_sources = uploaded_sources + web_sources
+    if not web_sources:
+        state["no_external_sources_found"] = True
+        state["external_sources_note"] = (
+            "No relevant external web sources were found; analysis is grounded in the uploaded document only."
+            if uploaded_sources
+            else "No relevant external sources were found."
+        )
 
     state["sources"] = [
         {
-            "title": source["title"],
-            "url": source["url"],
-            "content": source["content"] or source["title"],
+            **source,
+            "title": source.get("title") or "Untitled source",
+            "url": source.get("url") or "",
+            "content": source.get("content") or source.get("title") or "",
             "source_index": index,
+            "id": index,
+            "number": index,
         }
-        for index, source in enumerate(raw_sources, start=1)
+        for index, source in enumerate(combined_sources, start=1)
     ]
     return state

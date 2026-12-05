@@ -19,12 +19,13 @@ from typing import Any
 
 logger = logging.getLogger("citebolt.export")
 
-from jinja2 import Template
+from jinja2 import Environment, select_autoescape
 from markdown_it import MarkdownIt
 from pypdf import PdfReader, PdfWriter
 
 from app.text import (
     domain_of,
+    is_college_template_report,
     normalize_text,
     smart_title,
     source_description,
@@ -49,9 +50,19 @@ REPORT_TYPE_LABELS = {
 _CITATION = re.compile(r"\[(\d{1,3})\]")
 
 
+_JINJA_ENV = Environment(autoescape=select_autoescape(enabled_extensions=("html", "xml"), default_for_string=True))
+
+
+def _safe_http_url(url: Any) -> str:
+    raw = str(url or "").strip()
+    if raw.lower().startswith(("http://", "https://")):
+        return raw
+    return ""
+
+
 # --- shared helpers ---------------------------------------------------
 def _markdown() -> MarkdownIt:
-    md = MarkdownIt("commonmark", {"html": True, "linkify": False})
+    md = MarkdownIt("commonmark", {"html": False, "linkify": False})
     md.enable(["table", "strikethrough"])
     return md
 
@@ -67,7 +78,14 @@ def _as_html(markdown: str, source_count: int) -> str:
         return f'<sup class="cite"><a href="#source-{number}">{number}</a></sup>'
 
     with_cites = _CITATION.sub(cite, markdown or "")
-    return md.render(with_cites)
+    rendered = md.render(with_cites)
+    # Strip any unsafe javascript:/data:/vbscript: hrefs from Markdown links
+    return re.sub(
+        r'href="(?!https?://|#|/)[^"]*"',
+        'href="#"',
+        rendered,
+        flags=re.IGNORECASE,
+    )
 
 
 def _split_summary(markdown: str) -> tuple[str, str]:
@@ -95,17 +113,29 @@ def _split_summary(markdown: str) -> tuple[str, str]:
 def _structured_sources(sources: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     items = []
     for index, source in enumerate(sources or [], start=1):
-        url = str(source.get("url") or "")
+        is_uploaded = bool(
+            source.get("is_uploaded")
+            or source.get("uploaded_by_user")
+            or str(source.get("domain") or "").strip().lower() == "uploaded by user"
+        )
+        url = "" if is_uploaded else _safe_http_url(source.get("url"))
         items.append(
             {
                 "number": index,
-                "title": normalize_text(str(source.get("title") or f"Source {index}")),
+                "title": normalize_text(str(source.get("title") or source.get("filename") or f"Source {index}")),
                 "url": url,
-                "domain": domain_of(url),
+                "domain": "uploaded by user" if is_uploaded else domain_of(url),
                 "description": source_description(source),
             }
         )
     return items
+
+
+def _strip_non_template_placeholders(markdown: str) -> str:
+    """Ensure non-college exports never emit college placeholders or empty figure captions."""
+    from app.agents.section_engine import strip_placeholders_and_empty_figures
+
+    return strip_placeholders_and_empty_figures(markdown)
 
 
 def _meta_values(
@@ -345,7 +375,7 @@ def _render_pdf_reportlab(
 
     font_regular = "Helvetica"
     font_bold = "Helvetica-Bold"
-    is_template = (report_type == "template") or (report_type == "college") or ("college" in (topic or "").lower())
+    is_template = is_college_template_report(report_type, topic, body_md)
 
     if is_template:
         font_regular = "Times-Roman"
@@ -1071,6 +1101,10 @@ def _render_pdf_reportlab(
                 story.append(safe_paragraph(f'<a href="{s_url}" color="#0d9488">{html.escape(s_url)}</a>', source_url_style))
             if s_desc:
                 story.append(safe_paragraph(s_desc, source_desc_style))
+    elif not is_template and not structured:
+        story.append(Spacer(1, 8))
+        story.append(safe_paragraph("Sources", h2_style))
+        story.append(safe_paragraph("No external sources were found.", source_desc_style))
 
     NumberedCanvas._chapter1_page = None
     if is_template:
@@ -1092,7 +1126,7 @@ def markdown_to_pdf(
     structured = _structured_sources(sources)
     # The stored markdown ends with a Sources list for the app/markdown export;
     # PDF and Word build their own from structured data.
-    is_template = (report_type == "template") or (report_type == "college") or ("college" in (topic or "").lower())
+    is_template = is_college_template_report(report_type, topic, markdown)
     if is_template:
         clean = normalize_text(markdown)
         summary_md, body_md = "", clean
@@ -1107,7 +1141,7 @@ def markdown_to_pdf(
             meta=meta,
         )
     else:
-        clean = strip_sources_section(strip_leading_title(normalize_text(markdown)))
+        clean = _strip_non_template_placeholders(strip_sources_section(strip_leading_title(normalize_text(markdown))))
         summary_md, body_md = _split_summary(clean)
     meta = _meta_values(title or topic, topic, report_type, structured)
 
@@ -1120,7 +1154,7 @@ def markdown_to_pdf(
 
     if use_weasyprint:
         try:
-            template = Template((TEMPLATES / "report.html").read_text(encoding="utf-8"))
+            template = _JINJA_ENV.from_string((TEMPLATES / "report.html").read_text(encoding="utf-8"))
             document = template.render(
                 **meta,
                 description=f"{meta['title']} — a CiteBolt research report.",
@@ -1316,12 +1350,12 @@ def markdown_to_docx(
     from docx.shared import Pt, RGBColor, Cm, Inches
 
     structured = _structured_sources(sources)
-    is_template = (report_type == "template") or (report_type == "college") or ("college" in (topic or "").lower())
+    is_template = is_college_template_report(report_type, topic, markdown)
     if is_template:
         clean = normalize_text(markdown)
         summary_md, body_md = "", clean
     else:
-        clean = strip_sources_section(strip_leading_title(normalize_text(markdown)))
+        clean = _strip_non_template_placeholders(strip_sources_section(strip_leading_title(normalize_text(markdown))))
         summary_md, body_md = _split_summary(clean)
     meta = _meta_values(title or topic, topic, report_type, structured)
 
