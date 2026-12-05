@@ -3,8 +3,8 @@ const RAW_BASE =
   (import.meta.env.VITE_API_URL as string | undefined) ??
   "";
 
-/** API origin. Empty string means "same origin" (the Vite dev proxy). */
-export const API_BASE = RAW_BASE.replace(/\/$/, "");
+/** API origin. Empty string means same-origin (/api via Vercel rewrite in prod or Vite proxy in dev). */
+export const API_BASE = RAW_BASE.trim().replace(/\/+$/, "");
 
 export class ApiError extends Error {
   status: number;

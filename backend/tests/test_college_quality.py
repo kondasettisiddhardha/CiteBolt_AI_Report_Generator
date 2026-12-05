@@ -5460,6 +5460,160 @@ Numbered deployment steps:
         sources_short = [{"id": 1, "number": 1, "title": "Phosphorus Doping", "url": "https://example.org/short", "content": short_snippet_only}]
         self.assertEqual(validate_citations(bad_stat, sources_short), bad_stat)
 
+    def test_same_origin_vercel_proxy_rewrites_csp_and_sse_polling_contract(self):
+        """Verify vercel.json /api rewrite ordering, tight CSP connect-src, DEPLOY.md, and SSE backoff + polling fallback in RunProgress."""
+        import json
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent.parent
+        vercel_cfg = json.loads((root / "vercel.json").read_text(encoding="utf-8"))
+        rewrites = vercel_cfg.get("rewrites", [])
+        self.assertGreaterEqual(len(rewrites), 2)
+        self.assertEqual(
+            rewrites[0],
+            {
+                "source": "/api/(.*)",
+                "destination": "https://citebolt-ai-report-generator.onrender.com/api/$1",
+            },
+        )
+        self.assertEqual(rewrites[-1], {"source": "/(.*)", "destination": "/index.html"})
+
+        hdr_entries = vercel_cfg.get("headers", [])[0].get("headers", [])
+        hdr_map = {h["key"]: h["value"] for h in hdr_entries}
+        self.assertEqual(hdr_map["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(hdr_map["X-Frame-Options"], "DENY")
+        csp = hdr_map["Content-Security-Policy"]
+        self.assertIn("connect-src 'self' http://127.0.0.1:8001 http://localhost:8001;", csp)
+        self.assertNotIn("citebolt-ai-report-generator.onrender.com", csp)
+
+        public_headers = (root / "public" / "_headers").read_text(encoding="utf-8")
+        self.assertIn("connect-src 'self' http://127.0.0.1:8001 http://localhost:8001;", public_headers)
+        self.assertNotIn("citebolt-ai-report-generator.onrender.com", public_headers)
+
+        api_ts = (root / "src" / "lib" / "api.ts").read_text(encoding="utf-8")
+        self.assertIn("RAW_BASE.trim()", api_ts)
+        run_stream_ts = (root / "src" / "lib" / "runStream.ts").read_text(encoding="utf-8")
+        self.assertIn("MAX_SSE_RECONNECTS = 3", run_stream_ts)
+        self.assertIn("getSseReconnectDelayMs", run_stream_ts)
+        self.assertIn("isTerminalRunStatus", run_stream_ts)
+
+        run_progress = (root / "src" / "pages" / "RunProgress.tsx").read_text(encoding="utf-8")
+        self.assertIn("scheduleReconnectOrFallback", run_progress)
+        self.assertIn("getSseReconnectDelayMs", run_progress)
+        self.assertIn("POLL_INTERVAL_FALLBACK_MS", run_progress)
+
+        deploy_md = (root / "DEPLOY.md").read_text(encoding="utf-8")
+        self.assertIn("COOKIE_SAMESITE=lax", deploy_md)
+        self.assertIn("COOKIE_SECURE=true", deploy_md)
+        self.assertIn("TRUST_PROXY_HEADERS=true", deploy_md)
+
+    def test_first_party_cookie_csrf_and_multi_proxy_xff_behind_vercel(self):
+        """Verify session cookies omit Domain, Set-Cookie uses Lax+Secure when configured, CSRF allows Vercel origin, and XFF picks first client IP behind Vercel+Render."""
+        from types import SimpleNamespace
+        from fastapi import HTTPException, Response
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from starlette.requests import Request as StarletteRequest
+
+        from app.config import resolve_cookie_settings
+        from app.db import Base
+        from app.models import OtpCode, User
+        from app.security import hash_otp
+        import app.main as app_main
+
+        def _step_coro(coro):
+            try:
+                coro.send(None)
+            except StopIteration as stop:
+                return stop.value
+            finally:
+                coro.close()
+            raise AssertionError("Coroutine suspended unexpectedly")
+
+        samesite, secure = resolve_cookie_settings(
+            "lax", "true", "https://cite-bolt-ai-report-generator.vercel.app"
+        )
+        self.assertEqual((samesite, secure), ("lax", True))
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        vercel_origin = "https://cite-bolt-ai-report-generator.vercel.app"
+
+        with TestSession() as db:
+            db.add(User(id="u_vercel", email="vercel@example.com"))
+            db.add(
+                OtpCode(
+                    email="vercel@example.com",
+                    code_hash=hash_otp("123456"),
+                    expires_at=app_main.datetime.now(app_main.timezone.utc)
+                    + app_main.timedelta(minutes=10),
+                )
+            )
+            db.commit()
+
+            with patch.object(app_main, "COOKIE_SAMESITE", "lax"), patch.object(
+                app_main, "COOKIE_SECURE", True
+            ), patch.object(
+                app_main, "_cors_origins", [vercel_origin]
+            ), patch.object(
+                app_main, "TRUST_PROXY_HEADERS", True
+            ), patch.object(
+                app_main, "OTP_IP_MAX_REQUESTS", 1
+            ), patch.dict(
+                app_main._otp_ip_requests, {}, clear=True
+            ):
+                # 1. Multi-hop XFF (Client -> Vercel -> Render): first hop isolates distinct clients
+                req_a = SimpleNamespace(
+                    client=SimpleNamespace(host="10.0.0.1"),
+                    headers={"x-forwarded-for": "203.0.113.10, 76.76.21.1"},
+                )
+                req_b = SimpleNamespace(
+                    client=SimpleNamespace(host="10.0.0.1"),
+                    headers={"x-forwarded-for": "203.0.113.11, 76.76.21.1"},
+                )
+                app_main._check_otp_ip_rate_limit(req_a)
+                with self.assertRaises(HTTPException) as blocked_a:
+                    app_main._check_otp_ip_rate_limit(req_a)
+                self.assertEqual(blocked_a.exception.status_code, 429)
+                app_main._check_otp_ip_rate_limit(req_b)
+
+                # 2. verify_code emits host-only cookie (no Domain=) with HttpOnly, SameSite=lax, Secure
+                resp = Response()
+                out = app_main.verify_code({"email": "vercel@example.com", "code": "123456"}, resp, db=db)
+                self.assertEqual(out["user"]["email"], "vercel@example.com")
+                set_cookie = resp.headers.get("set-cookie", "")
+                self.assertIn("HttpOnly", set_cookie)
+                self.assertIn("SameSite=lax", set_cookie)
+                self.assertIn("Secure", set_cookie)
+                self.assertNotIn("Domain=", set_cookie)
+
+                # 3. CSRF middleware accepts forwarded Vercel Origin + X-Requested-With, rejects foreign Origin
+                async def _call_mw(method: str, path: str, headers: list[tuple[bytes, bytes]]):
+                    scope = {"type": "http", "method": method, "path": path, "headers": headers}
+                    req = StarletteRequest(scope)
+                    async def _ok(_r):
+                        return Response(content=b'{"ok":true}', media_type="application/json")
+                    return await app_main.security_and_csrf_middleware(req, _ok)
+
+                allowed_res = _step_coro(
+                    _call_mw(
+                        "POST",
+                        "/api/auth/verify-otp",
+                        [(b"origin", vercel_origin.encode()), (b"x-requested-with", b"XMLHttpRequest")],
+                    )
+                )
+                self.assertEqual(allowed_res.status_code, 200)
+
+                evil_res = _step_coro(
+                    _call_mw(
+                        "POST",
+                        "/api/auth/logout",
+                        [(b"origin", b"https://evil.example.com"), (b"x-requested-with", b"XMLHttpRequest")],
+                    )
+                )
+                self.assertEqual(evil_res.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

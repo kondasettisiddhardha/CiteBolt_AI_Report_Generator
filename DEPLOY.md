@@ -1,13 +1,14 @@
 # Deploying CiteBolt
 
-This guide covers deploying CiteBolt with a **Render Docker backend**, an **external PostgreSQL database**, and a **static frontend on another domain** (Cloudflare Pages, Vercel, Netlify, Render Static Site, etc.).
+This guide covers deploying CiteBolt with a **Render Docker backend**, an **external PostgreSQL database**, and a **Vercel static frontend** that proxies `/api/*` through a same-origin rewrite in `vercel.json`.
 
 ## Architecture Overview
 
 - **Backend**: FastAPI + Uvicorn container built from [backend/Dockerfile](backend/Dockerfile). Set the service **Root Directory** to `backend` on Render (it installs `requirements.txt` and starts `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`).
 - **Database**: External PostgreSQL via `DATABASE_URL` (`postgres://...` and `postgresql://...` are automatically adapted to `postgresql+psycopg://...`). Tables are created automatically at startup via SQLAlchemy `Base.metadata.create_all()`. Local development defaults to SQLite when `DATABASE_URL` is unset.
-- **Frontend**: Static Vite build (`npm run build` -> `dist/`) with `VITE_API_BASE` set to the deployed backend URL (e.g., `https://citebolt-api.onrender.com`). Local dev leaves `VITE_API_BASE` empty so `/api` requests use the Vite proxy in `vite.config.ts`.
-- **Cross-Domain Auth Cookies**: Because the frontend and backend live on different origins, set `COOKIE_SAMESITE=none`, `COOKIE_SECURE=true`, `FRONTEND_URL=https://your-frontend-domain`, and `ALLOWED_ORIGINS=https://your-frontend-domain`.
+- **Frontend & Same-Origin API Proxy**: Static Vite build (`npm run build` -> `dist/`). Remove/omit `VITE_API_BASE` in Vercel so the frontend issues relative `/api/...` requests. `vercel.json` rewrites `/api/(.*)` directly to `https://citebolt-ai-report-generator.onrender.com/api/$1` (before the SPA `/(.*) -> /index.html` fallback). Local dev also leaves `VITE_API_BASE` empty so `/api` uses the Vite proxy in `vite.config.ts`.
+- **First-Party Auth Cookies**: Because Vercel proxies `/api/*` on the same origin, third-party cookie blocking in Incognito, Safari, and Firefox no longer applies. On Render, set `COOKIE_SAMESITE=lax`, `COOKIE_SECURE=true`, `FRONTEND_URL=https://cite-bolt-ai-report-generator.vercel.app`, `ALLOWED_ORIGINS=https://cite-bolt-ai-report-generator.vercel.app`, and `TRUST_PROXY_HEADERS=true`. (Cookies are set host-only with no `Domain` attribute, CSRF verifies the forwarded `Origin` against `ALLOWED_ORIGINS`/`FRONTEND_URL`, and `TRUST_PROXY_HEADERS=true` extracts the client IP from the first `X-Forwarded-For` hop behind Vercel + Render.)
+- **Long Runs / Progress Updates**: Run progress connects over SSE (`/api/runs/{id}/stream`) and automatically reconnects with exponential backoff before degrading cleanly to periodic polling (`GET /api/runs/{id}`) if Vercel buffers or closes a long-lived stream.
 
 ---
 
@@ -26,8 +27,8 @@ This guide covers deploying CiteBolt with a **Render Docker backend**, an **exte
 | `TRUST_PROXY_HEADERS` | Set `true` behind Render's reverse proxy to rate-limit OTP requests using the first `X-Forwarded-For` client IP hop (default: `false` locally). |
 | `ALLOWED_ORIGINS` | Comma-separated frontend origins allowed by CORS with credentials. |
 | `FRONTEND_URL` | Public URL of the deployed frontend (used in email links, CORS, and cookie defaults). |
-| `COOKIE_SAMESITE` | Session cookie `SameSite` attribute: `lax`, `strict`, or `none` (use `none` cross-site). |
-| `COOKIE_SECURE` | Session cookie `Secure` flag (`true`/`false`; defaults `true` for HTTPS or `SameSite=none`). |
+| `COOKIE_SAMESITE` | Session cookie `SameSite` attribute: `lax`, `strict`, or `none` (set `lax` when using Vercel `/api` rewrite). |
+| `COOKIE_SECURE` | Session cookie `Secure` flag (`true`/`false`; set `true` in production HTTPS). |
 | `DATABASE_URL` | PostgreSQL connection URL (`postgres://` or `postgresql://`); leave empty for local SQLite. |
 | `JWT_SECRET` | Required HMAC signing key for session JWT cookies (refuses startup if empty or dev default). |
 | `SESSION_DAYS` | Number of days before an issued session JWT cookie expires (default: `7`). |
@@ -72,6 +73,6 @@ This guide covers deploying CiteBolt with a **Render Docker backend**, an **exte
 
 | Variable | One-line purpose |
 | --- | --- |
-| `VITE_API_BASE` | Production backend origin (e.g. `https://citebolt-api.onrender.com`); empty locally to use Vite proxy. |
-| `VITE_API_URL` | Legacy alias supported as fallback if `VITE_API_BASE` is unset. |
+| `VITE_API_BASE` | Leave unset/empty on Vercel (same-origin `/api` rewrite) and locally (Vite proxy). |
+| `VITE_API_URL` | Legacy alias supported as fallback if `VITE_API_BASE` is unset (leave unset in production). |
 | `VITE_SUPPORT_EMAIL` | Optional support email address rendered on the Contact page. |

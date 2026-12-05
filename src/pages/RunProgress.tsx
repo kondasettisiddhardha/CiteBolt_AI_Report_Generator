@@ -23,6 +23,14 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { API_BASE, api, exportUrl } from "@/lib/api";
+import {
+  getSseReconnectDelayMs,
+  isReadyReportStatus,
+  isTerminalRunStatus,
+  MAX_SSE_RECONNECTS,
+  POLL_INTERVAL_FALLBACK_MS,
+  POLL_INTERVAL_WHILE_SSE_MS,
+} from "@/lib/runStream";
 import { useConfirm } from "@/components/ConfirmDialog";
 import {
   getNotifyWhenReadyChoice,
@@ -111,9 +119,11 @@ export default function RunProgress() {
   const [notifyEnabled, setNotifyEnabled] = useState<boolean>(() => getNotifyWhenReadyChoice());
   const readerRef = useRef<AbortController | null>(null);
   const prevStatusRef = useRef<string | null>(null);
+  const seenModelSwitchesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     prevStatusRef.current = null;
+    seenModelSwitchesRef.current.clear();
   }, [id]);
 
   const handleToggleNotify = async () => {
@@ -179,12 +189,22 @@ export default function RunProgress() {
         }
         return prev;
       });
+      if (data.status === "running") {
+        setSteps((prev) => ({
+          research: prev.research.state === "done" ? prev.research : { state: "done", message: "Sources gathered" },
+          analysis: prev.analysis.state === "done" ? prev.analysis : { state: "done", message: "Insights extracted" },
+          writing:
+            prev.writing.state === "done"
+              ? prev.writing
+              : { state: "running", message: data.current_section_title || "Drafting sections..." },
+        }));
+      }
     }
     if (data.status === "failed" && data.error_message) {
       const msg = String(data.error_message).split("\n")[0].slice(0, 220);
       setFatalError(msg);
     }
-    if (data.status === "completed") {
+    if (isReadyReportStatus(data.status)) {
       setSteps({
         research: { state: "done", message: "Sources gathered" },
         analysis: { state: "done", message: "Insights extracted" },
@@ -207,26 +227,100 @@ export default function RunProgress() {
     return () => clearInterval(interval);
   }, [run]);
 
-  // Stream progress while running
+  // Stream progress via SSE with exponential-backoff reconnect, then degrade cleanly to polling
   useEffect(() => {
     if (!run || run.status !== "running") return;
 
-    const controller = new AbortController();
-    readerRef.current = controller;
+    let disposed = false;
+    let sseActive = true;
+    let pollingOnly = false;
+    let reconnectAttempt = 0;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollInFlight = false;
+    let activeController: AbortController | null = null;
+
+    const handleCompletionCheck = (data?: RunDetail | null) => {
+      if (disposed || !data) return false;
+      if (isReadyReportStatus(data.status)) {
+        navigate(`/reports/${id}`, { replace: true });
+        return true;
+      }
+      return isTerminalRunStatus(data.status);
+    };
+
+    const pollOnce = async () => {
+      if (disposed || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const updated = await loadRun();
+        if (handleCompletionCheck(updated)) {
+          disposed = true;
+        }
+      } catch {
+        // Ignore transient proxy/network errors; next poll retry recovers cleanly
+      } finally {
+        pollInFlight = false;
+      }
+    };
+
+    const schedulePoll = () => {
+      if (disposed) return;
+      const delay = sseActive && !pollingOnly ? POLL_INTERVAL_WHILE_SSE_MS : POLL_INTERVAL_FALLBACK_MS;
+      pollTimer = setTimeout(async () => {
+        await pollOnce();
+        if (!disposed) {
+          schedulePoll();
+        }
+      }, delay);
+    };
+
+    const scheduleReconnectOrFallback = async () => {
+      sseActive = false;
+      if (disposed) return;
+      await pollOnce();
+      if (disposed) return;
+      if (reconnectAttempt < MAX_SSE_RECONNECTS) {
+        const delay = getSseReconnectDelayMs(reconnectAttempt);
+        reconnectAttempt += 1;
+        reconnectTimer = setTimeout(() => {
+          if (!disposed) {
+            void connect();
+          }
+        }, delay);
+      } else {
+        pollingOnly = true;
+      }
+    };
 
     const connect = async () => {
+      if (disposed || pollingOnly) return;
+      const controller = new AbortController();
+      activeController = controller;
+      readerRef.current = controller;
+      sseActive = true;
+
       try {
         const response = await fetch(`${API_BASE}/api/runs/${id}/stream`, {
           credentials: "include",
           signal: controller.signal,
         });
+        if (!response.ok) {
+          if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+            pollingOnly = true;
+            sseActive = false;
+            await pollOnce();
+            return;
+          }
+          throw new Error(`Stream unavailable (${response.status})`);
+        }
         if (!response.body) throw new Error("No stream available.");
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
 
-        while (true) {
+        while (!disposed) {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
@@ -238,6 +332,7 @@ export default function RunProgress() {
             const line = chunk.split("\n").find((item) => item.startsWith("data: "));
             if (!line) continue;
             const event: StageEvent = JSON.parse(line.slice(6));
+            reconnectAttempt = 0;
 
             if (event.type === "section_progress" && event.section_index && event.total_sections) {
               const clampedIdx = Math.min(event.section_index, event.total_sections);
@@ -250,12 +345,16 @@ export default function RunProgress() {
                 active_model: event.active_model,
               });
             } else if (event.type === "model_switched") {
-              toast.info(event.message || `Switched to fallback model ${event.active_model}`);
+              const key = `${event.old_model || ""}->${event.active_model || ""}:${event.message || ""}`;
+              if (!seenModelSwitchesRef.current.has(key)) {
+                seenModelSwitchesRef.current.add(key);
+                toast.info(event.message || `Switched to fallback model ${event.active_model}`);
+              }
               setSectionProgress((prev) => (prev ? { ...prev, active_model: event.active_model } : null));
             } else if (event.type === "paused") {
               toast.warning(event.message || "Run paused: daily token limit reached.");
               setRun((prev) => (prev ? { ...prev, status: "Paused: daily token limit reached", error_message: event.message || null } : null));
-              await loadRun();
+              await pollOnce();
             } else if (event.type === "stage" && event.node) {
               setSteps((current) => ({
                 ...current,
@@ -272,56 +371,42 @@ export default function RunProgress() {
                 },
               }));
               if (event.node === "writing" && event.status === "done") {
-                setTimeout(async () => {
-                  const data = await loadRun();
-                  if (data?.status === "completed" || data?.status === "completed_with_warnings") {
-                    navigate(`/reports/${id}`, { replace: true });
-                  }
+                setTimeout(() => {
+                  void pollOnce();
                 }, 500);
               }
             } else if (event.type === "report" || event.type === "complete" || event.type === "end") {
-              const data = await loadRun();
-              if (data?.status === "completed" || data?.status === "completed_with_warnings") {
-                navigate(`/reports/${id}`, { replace: true });
-              }
+              await pollOnce();
+              if (disposed) return;
             } else if (event.type === "error") {
               const rawMsg = event.error ?? event.message ?? "An error occurred.";
               const safeUiMsg = String(rawMsg).split("\n")[0].slice(0, 220);
               setFatalError(safeUiMsg);
-              await loadRun();
+              await pollOnce();
             }
           }
         }
-        // Stream finished
-        const finalData = await loadRun();
-        if (finalData?.status === "completed" || finalData?.status === "completed_with_warnings") {
-          navigate(`/reports/${id}`, { replace: true });
+        // Stream ended cleanly; verify whether run finished or proxy cut off early
+        if (!disposed && !controller.signal.aborted) {
+          await scheduleReconnectOrFallback();
         }
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          const finalData = await loadRun();
-          if (finalData?.status === "completed" || finalData?.status === "completed_with_warnings") {
-            navigate(`/reports/${id}`, { replace: true });
-          }
+      } catch {
+        if (!disposed && !controller.signal.aborted) {
+          await scheduleReconnectOrFallback();
         }
       }
     };
 
     void connect();
-
-    // Foolproof polling fallback while running
-    const pollTimer = setInterval(async () => {
-      const updated = await loadRun();
-      if (updated?.status === "completed" || updated?.status === "completed_with_warnings") {
-        navigate(`/reports/${id}`, { replace: true });
-      }
-    }, 2000);
+    schedulePoll();
 
     return () => {
-      clearInterval(pollTimer);
-      controller.abort();
+      disposed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pollTimer) clearTimeout(pollTimer);
+      activeController?.abort();
     };
-  }, [id, run?.status, loadRun]);
+  }, [id, run?.status, loadRun, navigate]);
 
   // ESC key to close preview drawer
   useEffect(() => {
@@ -410,7 +495,7 @@ export default function RunProgress() {
     }
   };
 
-  const isCompleted = run?.status === "completed";
+  const isCompleted = isReadyReportStatus(run?.status);
   const isRunning = run?.status === "running";
   const isPaused = Boolean(run?.status && run.status.toLowerCase().includes("pause"));
   const isFailed = run?.status === "failed" && !isPaused;

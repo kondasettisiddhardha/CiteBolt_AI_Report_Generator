@@ -2191,7 +2191,7 @@ def normalize_college_captions_and_placeholders(text: str) -> str:
     return text
 
 
-VERIFIED_TEST_COUNT = 134
+VERIFIED_TEST_COUNT = 136
 
 
 def get_verified_test_count() -> int:
