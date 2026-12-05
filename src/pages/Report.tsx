@@ -28,6 +28,20 @@ interface SourceItem {
   description?: string;
   snippet?: string;
   content?: string;
+  is_uploaded?: boolean;
+}
+
+function isUploadedSource(source: SourceItem): boolean {
+  return Boolean(
+    source.is_uploaded ||
+      (source.domain && source.domain.trim().toLowerCase() === "uploaded by user")
+  );
+}
+
+function cleanUploadedTitle(title: string): string {
+  return (title || "Uploaded document")
+    .replace(/\s*(?:[—–-]\s*)?\(?uploaded by user\)?\s*$/i, "")
+    .trim();
 }
 
 interface RunDetail {
@@ -507,7 +521,9 @@ export default function Report() {
                     const num = parseInt(numStr, 10);
                     const source = sourcesMap.get(num);
                     const tooltip = source
-                      ? `${source.title}${source.domain ? ` — ${source.domain}` : ""}`
+                      ? isUploadedSource(source)
+                        ? `${cleanUploadedTitle(source.title)} (uploaded by user)`
+                        : `${source.title}${source.domain ? ` — ${source.domain}` : ""}`
                       : `Source ${numStr}`;
                     return (
                       <a
@@ -550,6 +566,8 @@ export default function Report() {
               <ol className="mt-4 space-y-4">
                 {run.sources.map((source, index) => {
                   const num = index + 1;
+                  const uploaded = isUploadedSource(source);
+                  const displayTitle = uploaded ? cleanUploadedTitle(source.title) : source.title;
                   return (
                     <li
                       key={num}
@@ -558,23 +576,27 @@ export default function Report() {
                     >
                       <div className="flex items-baseline gap-2">
                         <span className="font-bold text-accent">[{num}]</span>
-                        {source.url ? (
+                        {source.url && !uploaded ? (
                           <a
                             href={source.url}
                             target="_blank"
                             rel="noreferrer"
                             className="font-semibold text-fg hover:text-accent hover:underline"
                           >
-                            {source.title}
+                            {displayTitle}
                           </a>
                         ) : (
-                          <span className="font-semibold text-fg">{source.title}</span>
+                          <span className="font-semibold text-fg">{displayTitle}</span>
                         )}
-                        {source.domain && (
-                          <span className="text-xs text-muted">— {source.domain}</span>
+                        {uploaded ? (
+                          <span className="text-xs text-muted">(uploaded by user)</span>
+                        ) : (
+                          source.domain && (
+                            <span className="text-xs text-muted">— {source.domain}</span>
+                          )
                         )}
                       </div>
-                      {source.url && (
+                      {source.url && !uploaded && (
                         <a
                           href={source.url}
                           target="_blank"
@@ -584,7 +606,7 @@ export default function Report() {
                           {source.url}
                         </a>
                       )}
-                      {(source.description || source.snippet || source.content) && (
+                      {!uploaded && (source.description || source.snippet || source.content) && (
                         <p className="mt-1 text-sm text-muted">
                           {source.description || source.snippet || source.content}
                         </p>

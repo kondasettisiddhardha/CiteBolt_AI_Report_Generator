@@ -10,6 +10,7 @@ import re
 import time
 from collections import Counter
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -112,6 +113,7 @@ def _collect_sources(topic: str) -> list[dict[str, str]]:
                 sources = _dedupe(sources)
                 if sources:
                     sources = _verify_sources(sources)
+                    sources = deprioritise_social_video_sources(sources)
                     logger.info("Research Agent collected %d sources via %s", len(sources), name)
                     return sources[: TARGET_SOURCE_COUNT + 3]
                 raise RuntimeError("search returned no results")
@@ -145,7 +147,7 @@ def _dedupe(sources: list[dict[str, str]]) -> list[dict[str, str]]:
         source["content"] = source.get("content", "").strip()[:SNIPPET_CHARS]
         kept.append(source)
 
-    return kept
+    return deprioritise_social_video_sources(kept)
 
 
 def _reachable(url: str) -> bool:
@@ -217,7 +219,7 @@ def extract_uploaded_sources(context: str) -> list[dict[str, Any]]:
     if not matches:
         uploaded.append(
             {
-                "title": "Uploaded document (uploaded by user)",
+                "title": "Uploaded document",
                 "filename": "uploaded_document",
                 "url": "",
                 "domain": "uploaded by user",
@@ -232,7 +234,7 @@ def extract_uploaded_sources(context: str) -> list[dict[str, Any]]:
     if preamble:
         uploaded.append(
             {
-                "title": "User-supplied background notes (uploaded by user)",
+                "title": "User-supplied background notes",
                 "filename": "background_notes",
                 "url": "",
                 "domain": "uploaded by user",
@@ -249,10 +251,16 @@ def extract_uploaded_sources(context: str) -> list[dict[str, Any]]:
         body = raw[start:end].strip()
         if not body:
             continue
+        clean_filename = re.sub(
+            r"\s*(?:[\u2014\u2013\-]\s*)?\(?uploaded by user\)?\s*$",
+            "",
+            filename,
+            flags=re.IGNORECASE,
+        ).strip() or filename
         uploaded.append(
             {
-                "title": f"{filename} (uploaded by user)" if "uploaded by user" not in filename.lower() else filename,
-                "filename": filename,
+                "title": clean_filename,
+                "filename": clean_filename,
                 "url": "",
                 "domain": "uploaded by user",
                 "is_uploaded": True,
@@ -261,6 +269,56 @@ def extract_uploaded_sources(context: str) -> list[dict[str, Any]]:
             }
         )
     return uploaded
+
+
+_VIDEO_SOCIAL_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "tiktok.com",
+    "facebook.com",
+    "fb.com",
+    "fb.watch",
+    "instagram.com",
+    "instagr.am",
+    "x.com",
+    "twitter.com",
+    "reddit.com",
+    "redd.it",
+)
+
+
+def _is_video_or_social_source(source: dict[str, Any]) -> bool:
+    """Return True if a web result comes from video or social media domains."""
+    if source.get("is_uploaded") or source.get("uploaded_by_user"):
+        return False
+    url = str(source.get("url") or "").strip().lower()
+    if not url:
+        return False
+    host = (urlparse(url).netloc or "").split(":", 1)[0].lower()
+    if not host and "://" not in url:
+        host = url.split("/", 1)[0].split(":", 1)[0].lower()
+    return any(host == d or host.endswith("." + d) for d in _VIDEO_SOCIAL_DOMAINS)
+
+
+def deprioritise_social_video_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep video/social results only when fewer than 3 other web results exist."""
+    uploaded: list[dict[str, Any]] = []
+    other_web: list[dict[str, Any]] = []
+    social_video: list[dict[str, Any]] = []
+
+    for src in sources or []:
+        if not isinstance(src, dict):
+            continue
+        if src.get("is_uploaded") or src.get("uploaded_by_user"):
+            uploaded.append(src)
+        elif _is_video_or_social_source(src):
+            social_video.append(src)
+        else:
+            other_web.append(src)
+
+    if len(other_web) >= 3:
+        return uploaded + other_web
+    return uploaded + other_web + social_video
 
 
 def _meaningful_terms(text: str, *, min_len: int = 3, top_n: int | None = None) -> list[str]:
@@ -315,7 +373,7 @@ def filter_relevant_web_sources(
         else:
             logger.debug("Dropped off-topic web source: %s", src.get("title", ""))
 
-    return kept
+    return deprioritise_social_video_sources(kept)
 
 
 def build_clean_search_query(topic: str, context: str = "") -> str:

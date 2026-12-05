@@ -5023,6 +5023,221 @@ Numbered deployment steps:
         self.assertIn("letters_home.pdf", pdf_text)
         self.assertIn("uploaded by user", pdf_text)
 
+    def test_regression_leaked_dagger_citations_normalized_and_invalid_dropped(self):
+        """Item 1: [n†...] markers normalize to [n]; invalid [n] markers are dropped, and sentences with no valid citation left are removed."""
+        import io
+        from pypdf import PdfReader
+        from app.export import markdown_to_pdf
+        from app.text import filter_and_renumber_sources, normalise_citation_markers, validate_citations
+
+        sources = [
+            {"id": 1, "number": 1, "title": "Solar Cell Physics", "url": "https://nrel.gov/pv", "content": "Photons excite electrons."},
+            {"id": 2, "number": 2, "title": "Grid Inverters", "url": "https://ieee.org/inv", "content": "Inverters output AC power."},
+        ]
+        self.assertEqual(normalise_citation_markers("Fact [1†L1-L4][2†L1-L4] and [2†L1-L3]."), "Fact [1][2] and [2].")
+
+        raw_md = (
+            "## Findings\n\n"
+            "Semiconductor wafers convert sunlight [1†L1-L4][2†L1-L4]. "
+            "Phantom market figures spiked last quarter [4†L1-L7]. "
+            "Inverter stages stabilize frequency [2†L1-L3][9]. "
+            "Routine maintenance keeps glass clean."
+        )
+        validated = validate_citations(raw_md, sources)
+        self.assertNotIn("†", validated)
+        self.assertIn("Semiconductor wafers convert sunlight [1][2].", validated)
+        self.assertNotIn("Phantom market figures", validated)
+        self.assertNotIn("[4]", validated)
+        self.assertIn("Inverter stages stabilize frequency [2].", validated)
+        self.assertNotIn("[9]", validated)
+        self.assertIn("Routine maintenance keeps glass clean.", validated)
+
+        renumbered_md, final_sources = filter_and_renumber_sources(raw_md, sources)
+        self.assertEqual(len(final_sources), 2)
+        self.assertNotIn("Phantom market figures", renumbered_md)
+        pdf_bytes = markdown_to_pdf(renumbered_md, topic="Solar Power", sources=final_sources, report_type="auto")
+        pdf_text = "".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(pdf_bytes)).pages)
+        self.assertNotIn("†", pdf_text)
+        self.assertNotIn("L1-L7", pdf_text)
+        self.assertNotIn("Phantom market figures", pdf_text)
+
+    def test_regression_sources_clean_snippets_and_uploaded_without_duplicate_or_snippet(self):
+        """Item 2: Web snippets strip markdown headings/bullets and stop cleanly at sentence boundary <=200 chars; uploaded docs print only filename and '(uploaded by user)' with no snippet."""
+        import io
+        from pathlib import Path
+        from pypdf import PdfReader
+        from app.agents.research import extract_uploaded_sources
+        from app.export import markdown_to_pdf
+        from app.text import build_sources_markdown, source_description
+
+        raw_ctx = (
+            "--- field_notes.pdf ---\n"
+            "Hey there! These opening lines come from the very start of the uploaded file."
+        )
+        uploaded = extract_uploaded_sources(raw_ctx)[0]
+        self.assertEqual(uploaded["title"], "field_notes.pdf")
+        self.assertEqual(uploaded["domain"], "uploaded by user")
+        self.assertEqual(source_description(uploaded), "")
+
+        messy_web = {
+            "id": 2,
+            "number": 2,
+            "title": "Silicon Photovoltaics Guide",
+            "url": "https://energy.gov/pv-guide",
+            "content": (
+                "### 1. Photovoltaic Fundamentals\n"
+                "- Solar cells convert photons into direct current across a doped junction. "
+                "- Anti-reflective coatings minimize surface light loss in modern panels. "
+                "Cut off tail without terminal punctuation"
+            ),
+        }
+        cleaned_desc = source_description(messy_web)
+        self.assertNotIn("###", cleaned_desc)
+        self.assertNotIn("Photovoltaic Fundamentals", cleaned_desc)
+        self.assertFalse(cleaned_desc.lstrip().startswith("-"))
+        self.assertLessEqual(len(cleaned_desc), 200)
+        self.assertTrue(cleaned_desc.endswith("."))
+        self.assertNotIn("Cut off tail", cleaned_desc)
+
+        srcs_md = build_sources_markdown([uploaded, messy_web])
+        self.assertIn("**field_notes.pdf** (uploaded by user)", srcs_md)
+        self.assertEqual(srcs_md.count("uploaded by user"), 1)
+        self.assertNotIn("Hey there!", srcs_md)
+
+        pdf_bytes = markdown_to_pdf(
+            "## Summary\n\nSolar panels generate DC power [1][2].",
+            topic="Solar Panels",
+            sources=[uploaded, messy_web],
+            report_type="auto",
+        )
+        pdf_text = "".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(pdf_bytes)).pages)
+        self.assertIn("field_notes.pdf", pdf_text)
+        self.assertEqual(pdf_text.count("uploaded by user"), 1)
+        self.assertNotIn("Hey there!", pdf_text)
+        self.assertNotIn("### 1.", pdf_text)
+
+        report_tsx = (Path(__file__).resolve().parent.parent.parent / "src" / "pages" / "Report.tsx").read_text(encoding="utf-8")
+        self.assertIn("!uploaded && (source.description || source.snippet || source.content)", report_tsx)
+
+    def test_regression_cross_section_repetition_prompted_filtered_and_regenerated(self):
+        """Item 3: Prior-section coverage is passed to the writer, >60% overlapping explanation sentences are dropped, and short sections regenerate once with new content."""
+        from app.agents.section_engine import (
+            drop_repetitive_sentences,
+            format_prior_coverage_summary,
+            run_section_pipeline,
+        )
+
+        sec1 = (
+            "## Working Principle\n\n"
+            "When sunlight strikes a silicon p-n junction, photons excite electrons across the depletion layer "
+            "to generate direct electric current [1]."
+        )
+        cov = format_prior_coverage_summary([("Working Principle", sec1)])
+        self.assertIn("do not re-explain; refer back briefly and add new information only", cov)
+        self.assertIn("Working Principle", cov)
+
+        rep_sec = (
+            "## Cell Architecture\n\n"
+            "In a solar module, photons strike the silicon p-n junction and excite electrons across the depletion layer "
+            "to produce direct electric current [1]."
+        )
+        deduped, dropped = drop_repetitive_sentences(rep_sec, [sec1], overlap_threshold=0.60)
+        self.assertGreaterEqual(dropped, 1)
+        self.assertEqual(deduped, "")
+
+        prompts_seen: list[str] = []
+        web_sources = [
+            {
+                "title": "NREL PV Cell Efficiency Handbook",
+                "url": "https://nrel.gov/pv-efficiency",
+                "content": (
+                    "Sunlight strikes the silicon p-n junction, photons excite electrons across the depletion layer "
+                    "to generate direct electric current. Monocrystalline PERC cells passivate the rear aluminum "
+                    "interface using dielectric layers to reduce carrier recombination losses cleanly."
+                ),
+            }
+        ]
+
+        def fake_gen(prompt: str, **kwargs):
+            prompts_seen.append(prompt)
+            if "Section Heading: ## Working Principle" in prompt:
+                return (
+                    sec1,
+                    {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+                )
+            if "Rewrite ONLY the section '## Cell Architecture'" in prompt:
+                return (
+                    "## Cell Architecture\n\n"
+                    "Building on the earlier junction principle, monocrystalline PERC designs add rear dielectric layers "
+                    "to cut recombination losses cleanly [1].",
+                    {"input_tokens": 10, "output_tokens": 22, "total_tokens": 32},
+                )
+            # First attempt repeats Section 1 verbatim/paraphrased
+            return (
+                rep_sec,
+                {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+            )
+
+        with patch("app.agents.section_engine.generate_text", side_effect=fake_gen), patch(
+            "app.agents.section_engine._collect_sources", return_value=web_sources
+        ):
+            res = run_section_pipeline(
+                {
+                    "topic": "Solar Photovoltaic Physics and Cell Designs",
+                    "context": "",
+                    "report_type": "auto",
+                    "length": "short",
+                    "outline": [
+                        {"level": 1, "title": "Working Principle", "target_words": 120},
+                        {"level": 1, "title": "Cell Architecture", "target_words": 120},
+                    ],
+                },
+                emit=lambda ev: None,
+                is_cancelled=lambda: False,
+            )
+
+        md = res["report"]
+        self.assertEqual(len(prompts_seen), 3)
+        self.assertTrue(any("do not re-explain; refer back briefly and add new information only" in p for p in prompts_seen))
+        self.assertIn("dielectric layers", md)
+        self.assertEqual(md.count("depletion layer"), 1)
+
+    def test_regression_video_social_sources_deprioritised_below_3_other(self):
+        """Item 4: Video/social domains (youtube.com, tiktok, facebook, instagram, x.com, reddit) are dropped when >=3 other results exist and kept last only when <3 other results exist."""
+        from app.agents.research import deprioritise_social_video_sources, filter_relevant_web_sources
+
+        social_domains = [
+            ("YT", "https://www.youtube.com/watch?v=123"),
+            ("TT", "https://www.tiktok.com/@solar/video/1"),
+            ("FB", "https://m.facebook.com/posts/1"),
+            ("IG", "https://www.instagram.com/p/1"),
+            ("X", "https://x.com/solar/status/1"),
+            ("RD", "https://www.reddit.com/r/solar/comments/1"),
+        ]
+        social_items = [
+            {"title": f"Solar {name}", "url": url, "content": "Solar panel photovoltaic efficiency discussion."}
+            for name, url in social_domains
+        ]
+        other_3 = [
+            {"title": "NREL Solar Guide", "url": "https://nrel.gov/solar", "content": "Solar panel photovoltaic efficiency."},
+            {"title": "IEEE PV Paper", "url": "https://ieeexplore.ieee.org/document/1", "content": "Solar photovoltaic arrays."},
+            {"title": "Domain Like MyX", "url": "https://myx.company/solar", "content": "Solar photovoltaic efficiency."},
+        ]
+
+        kept_many = filter_relevant_web_sources(social_items + other_3, "Solar photovoltaic efficiency")
+        kept_urls = [s["url"] for s in kept_many]
+        self.assertEqual(len(kept_many), 3)
+        self.assertIn("https://myx.company/solar", kept_urls)
+        for _, bad_url in social_domains:
+            self.assertNotIn(bad_url, kept_urls)
+
+        # When fewer than 3 other results exist (2 other), relevant video/social results are kept AFTER primary
+        other_2 = other_3[:2]
+        mixed_few = deprioritise_social_video_sources([social_items[0], other_2[0], social_items[-1], other_2[1]])
+        self.assertEqual(len(mixed_few), 4)
+        self.assertEqual([s["url"] for s in mixed_few[:2]], [other_2[0]["url"], other_2[1]["url"]])
+        self.assertEqual([s["url"] for s in mixed_few[2:]], [social_items[0]["url"], social_items[-1]["url"]])
+
 
 if __name__ == "__main__":
     unittest.main()

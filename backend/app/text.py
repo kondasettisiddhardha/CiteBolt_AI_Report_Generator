@@ -160,10 +160,12 @@ def prepare_report(
     topic: str = "",
     report_type: str = "auto",
 ) -> tuple[str, str]:
-    normalized = normalize_text(report_markdown or "")
+    normalized = normalise_citation_markers(normalize_text(report_markdown or ""))
     if not normalized:
         title = clean_title("", fallback_topic=topic)
         return title, ""
+    if sources is not None:
+        normalized = validate_citations(normalized, sources)
 
     is_template = is_college_template_report(report_type, topic, normalized)
     if not is_template:
@@ -201,6 +203,17 @@ def _is_uploaded_source(src: dict[str, Any]) -> bool:
     )
 
 
+def _clean_uploaded_title(raw_title: str, filename: str = "") -> str:
+    candidate = str(filename or raw_title or "Uploaded document").strip()
+    candidate = re.sub(
+        r"\s*(?:[\u2014\u2013\-]\s*)?\(?uploaded by user\)?\s*$",
+        "",
+        candidate,
+        flags=re.IGNORECASE,
+    ).strip()
+    return normalize_text(candidate) or "Uploaded document"
+
+
 def _normalise_sources_list(
     sources: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
@@ -212,7 +225,8 @@ def _normalise_sources_list(
             continue
         url = str(src.get("url") or "").strip()
         is_up = _is_uploaded_source(src)
-        title = str(src.get("title") or src.get("filename") or url or "Untitled source").strip()
+        raw_title = str(src.get("title") or src.get("filename") or url or "Untitled source").strip()
+        title = _clean_uploaded_title(raw_title, str(src.get("filename") or "")) if is_up else raw_title
         try:
             orig_id = int(src.get("id") or src.get("number") or src.get("index") or src.get("source_index") or position)
         except (TypeError, ValueError):
@@ -224,13 +238,16 @@ def _normalise_sources_list(
         if key in seen:
             seen[key]["orig_ids"].append(orig_id)
             continue
-        entry = {**src, "title": title, "url": url, "orig_ids": [orig_id]}
+        entry = {**src, "title": title, "url": "" if is_up else url, "orig_ids": [orig_id]}
         if is_up:
             entry["is_uploaded"] = True
             entry["uploaded_by_user"] = True
+            entry["filename"] = _clean_uploaded_title(title, str(src.get("filename") or ""))
             entry["domain"] = "uploaded by user"
+            entry["description"] = ""
             uploaded.append(entry)
         else:
+            entry["description"] = source_description(entry)
             web.append(entry)
         seen[key] = entry
     cleaned = uploaded + web
@@ -275,13 +292,192 @@ def heading_tree(markdown: str) -> list[dict[str, Any]]:
 
 
 _CITATION_PATTERN = re.compile(r"\[(\d+(?:\s*[,;]\s*\d+)*)\]")
+_DAGGER_CITATION_PATTERN = re.compile(r"[\[【]\s*(\d{1,4})\s*[†\u2020\u2021][^\]】\n]*[\]】]")
+_ABBREV_PLACEHOLDER_RE = re.compile(
+    r"\b(?:Fig|Figs|Tab|Table|Eq|Sec|Ch|No|Vol|pp|p|Ref|Dr|Mr|Mrs|Ms|Prof|Sr|Jr|vs|etc|al|e\.g|i\.e)\.",
+    re.IGNORECASE,
+)
+
+
+def normalise_citation_markers(text: str) -> str:
+    """Normalise OpenAI-style leaked citation markers like [4†L1-L7] or 【4†L1-L7】 to [4]."""
+    if not text:
+        return ""
+    out = _DAGGER_CITATION_PATTERN.sub(r"[\1]", text)
+    out = out.replace("【", "[").replace("】", "]")
+    return out
+
+
+def _split_sentences_preserve(text: str) -> list[str]:
+    """Split prose into sentences while preserving abbreviations and decimals."""
+    if not text or not text.strip():
+        return []
+    protected = text
+    placeholders: list[tuple[str, str]] = []
+
+    def _mask(match: re.Match[str]) -> str:
+        token = f"@@ABBR{len(placeholders)}@@"
+        placeholders.append((token, match.group(0)))
+        return token
+
+    protected = _ABBREV_PLACEHOLDER_RE.sub(_mask, protected)
+    # Protect initialisms like U.S. or U.K.
+    protected = re.sub(r"\b(?:[A-Za-z]\.){2,}", _mask, protected)
+    raw_parts = re.split(
+        r"(?:(?<=[.!?])|(?<=[.!?][\"'\)\]]))\s+(?=[A-Z0-9\[\"'\(])",
+        protected,
+    )
+    sentences: list[str] = []
+    for part in raw_parts:
+        restored = part
+        for token, orig in placeholders:
+            restored = restored.replace(token, orig)
+        restored = restored.strip()
+        if restored:
+            sentences.append(restored)
+    return sentences
+
+
+def _valid_source_id_set(sources: list[dict[str, Any]] | None) -> set[int]:
+    valid: set[int] = set()
+    for idx, src in enumerate(sources or [], start=1):
+        if not isinstance(src, dict):
+            continue
+        assigned = False
+        for key in ("id", "number", "n", "source_index"):
+            val = src.get(key)
+            if val is not None:
+                try:
+                    valid.add(int(val))
+                    assigned = True
+                except (ValueError, TypeError):
+                    pass
+        if not assigned:
+            valid.add(idx)
+        orig_ids = src.get("orig_ids")
+        if isinstance(orig_ids, list):
+            for oid in orig_ids:
+                try:
+                    valid.add(int(oid))
+                except (ValueError, TypeError):
+                    pass
+    return valid
+
+
+def _clean_sentence_citations(sentence: str, valid_ids: set[int]) -> str | None:
+    """Validate [n] markers in a sentence against valid_ids.
+
+    - Sentences with zero citation markers are kept unchanged.
+    - Invalid [n] markers are removed.
+    - If a sentence had citation marker(s) and none remain valid, drop the sentence (return None).
+    """
+    matches = list(_CITATION_PATTERN.finditer(sentence))
+    if not matches:
+        return sentence
+
+    valid_kept = 0
+    had_invalid = False
+
+    def _replace_bracket(match: re.Match[str]) -> str:
+        nonlocal valid_kept, had_invalid
+        raw_nums = [x.strip() for x in re.split(r"[,;]", match.group(1)) if x.strip()]
+        kept_nums: list[int] = []
+        for tok in raw_nums:
+            if tok.isdigit():
+                num = int(tok)
+                if num in valid_ids:
+                    kept_nums.append(num)
+                    valid_kept += 1
+                else:
+                    had_invalid = True
+            else:
+                had_invalid = True
+        return "".join(f"[{n}]" for n in kept_nums)
+
+    cleaned = _CITATION_PATTERN.sub(_replace_bracket, sentence)
+    if valid_kept == 0 and had_invalid:
+        return None
+    if had_invalid:
+        cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)
+        cleaned = re.sub(r"([,;:])\s*([.,;:])", r"\2", cleaned)
+        cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+        # Ensure we don't return a bare punctuation fragment
+        if not re.sub(r"\[\d+\]", "", cleaned).strip(" .,;:!?\"'()[]-"):
+            return None
+    return cleaned
+
+
+def validate_citations(markdown: str, sources: list[dict[str, Any]] | None) -> str:
+    """Normalise [n†...] markers to [n] and drop invalid citations and sentences left uncited."""
+    if not markdown:
+        return ""
+    normalised = normalise_citation_markers(markdown)
+    if sources is None:
+        return normalised
+
+    valid_ids = _valid_source_id_set(sources)
+    lines = normalised.splitlines()
+    out_lines: list[str] = []
+    in_code = False
+    in_sources_block = False
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            out_lines.append(line)
+            continue
+        if in_code:
+            out_lines.append(line)
+            continue
+
+        if re.match(r"^#{1,4}\s+(?:sources|references|bibliography|citations)\b", stripped, re.IGNORECASE):
+            in_sources_block = True
+            out_lines.append(line)
+            continue
+        if in_sources_block:
+            if re.match(r"^#{1,4}\s+\S", stripped):
+                in_sources_block = False
+            else:
+                out_lines.append(line)
+                continue
+
+        if not stripped:
+            out_lines.append("")
+            continue
+        if stripped.startswith("#") or stripped.startswith("|") or re.match(r"^\[\d{1,4}\]\s+\S", stripped):
+            out_lines.append(line)
+            continue
+
+        list_m = re.match(r"^(\s*(?:[-*+]|\d+[.)])\s+)(.*)$", line)
+        if list_m:
+            prefix, content = list_m.group(1), list_m.group(2).strip()
+            sents = _split_sentences_preserve(content)
+            kept_sents = [c for s in sents if (c := _clean_sentence_citations(s, valid_ids)) is not None]
+            if kept_sents:
+                out_lines.append(prefix + " ".join(kept_sents))
+            continue
+
+        sents = _split_sentences_preserve(stripped)
+        if not sents:
+            continue
+        kept_sents = [c for s in sents if (c := _clean_sentence_citations(s, valid_ids)) is not None]
+        if kept_sents:
+            leading_ws = line[: len(line) - len(line.lstrip(" "))]
+            out_lines.append(leading_ws + " ".join(kept_sents))
+
+    result = "\n".join(out_lines)
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result.strip()
 
 
 def renumber_citations(markdown: str, sources: list[dict[str, Any]] | None) -> str:
     if not markdown:
         return ""
+    markdown = normalise_citation_markers(markdown)
     if not sources:
-        return _CITATION_PATTERN.sub("", markdown)
+        return validate_citations(markdown, sources) if sources is not None else _CITATION_PATTERN.sub("", markdown)
+    markdown = validate_citations(markdown, sources)
 
     mapping: dict[int, int] = {}
     has_orig_ids = False
@@ -340,9 +536,13 @@ def renumber_citations(markdown: str, sources: list[dict[str, Any]] | None) -> s
 def filter_and_renumber_sources(
     markdown: str, sources: list[dict[str, Any]] | None
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Renumber citations 1..N with no gaps and drop uncited sources."""
-    if not markdown or not sources:
+    """Normalise [n†...] markers, validate citations, renumber 1..N with no gaps, and drop uncited web sources."""
+    if not markdown:
         return markdown, sources or []
+
+    validated_md = validate_citations(markdown, sources)
+    if not sources:
+        return validated_md, sources or []
 
     source_map: dict[int, dict[str, Any]] = {}
     for idx, s in enumerate(sources, start=1):
@@ -373,7 +573,7 @@ def filter_and_renumber_sources(
                 seen.add(id(s))
                 cited_order.append(sid_int)
 
-    for m in re.finditer(r"\[(\d{1,3})\]", markdown):
+    for m in re.finditer(r"\[(\d{1,3})\]", validated_md):
         num = int(m.group(1))
         if num in source_map:
             src_obj = source_map[num]
@@ -383,7 +583,7 @@ def filter_and_renumber_sources(
                 cited_order.append(num)
 
     if not cited_order:
-        return re.sub(r"(\d+)\s+%", r"\1%", markdown), sources
+        return re.sub(r"(\d+)\s+%", r"\1%", validated_md), sources
 
     new_sources: list[dict[str, Any]] = []
     remapping: dict[int, int] = {}
@@ -393,6 +593,15 @@ def filter_and_renumber_sources(
         src_copy = dict(original_src)
         src_copy["id"] = new_idx
         src_copy["number"] = new_idx
+        if _is_uploaded_source(src_copy):
+            clean_name = _clean_uploaded_title(str(src_copy.get("title") or ""), str(src_copy.get("filename") or ""))
+            src_copy["title"] = clean_name
+            src_copy["filename"] = clean_name
+            src_copy["url"] = ""
+            src_copy["domain"] = "uploaded by user"
+            src_copy["description"] = ""
+        else:
+            src_copy["description"] = source_description(src_copy)
         new_sources.append(src_copy)
 
         remapping[old_num] = new_idx
@@ -409,7 +618,7 @@ def filter_and_renumber_sources(
             return f"[{remapping[val]}]"
         return ""
 
-    updated_md = re.sub(r"\[(\d{1,3})\]", replace_citation, markdown)
+    updated_md = re.sub(r"\[(\d{1,3})\]", replace_citation, validated_md)
     updated_md = re.sub(r"(\d+)\s+%", r"\1%", updated_md)
     return updated_md, new_sources
 
@@ -468,15 +677,101 @@ def strip_leading_title(markdown: str) -> str:
     return "\n".join(lines).strip()
 
 
-def source_description(source: dict[str, Any]) -> str:
-    text = normalize_text(str(source.get("content") or source.get("snippet") or ""))
-    text = re.sub(r"\s+", " ", text).strip()
+def clean_snippet(raw: str, max_chars: int = 200) -> str:
+    """Strip markdown headings/bullets/formatting from a web snippet and cut cleanly at a sentence boundary."""
+    text = normalize_text(raw or "")
     if not text:
         return ""
-    sentence = re.split(r"(?<=[.!?])\s", text, 1)[0]
-    if len(sentence) > 160:
-        sentence = sentence[:157].rstrip() + "..."
-    return sentence
+
+    # Strip fenced code blocks & inline formatting
+    text = re.sub(r"```[^\n]*", " ", text)
+    text = re.sub(r"`([^`\n]+)`", r"\1", text)
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"(\*\*|__)(.*?)\1", r"\2", text)
+    text = re.sub(r"(?<!\w)(\*|_)(.+?)\1(?!\w)", r"\2", text)
+
+    cleaned_lines: list[tuple[bool, str]] = []
+    for raw_line in text.splitlines():
+        st = raw_line.strip()
+        if not st or re.match(r"^[-*_]{3,}$", st) or st.startswith("|"):
+            continue
+        is_heading = bool(re.match(r"^#{1,6}\s+", st))
+        line = re.sub(r"^#{1,6}\s*(?:\d+(?:\.\d+)*[.)]?\s*)?", "", st)
+        line = re.sub(r"^>\s*", "", line)
+        line = re.sub(r"^(?:[-*+\u2022]|\d{1,3}[.)])\s+", "", line)
+        line = line.strip()
+        if line:
+            cleaned_lines.append((is_heading, line))
+
+    has_prose_after_heading = any(
+        not is_h and re.search(r"[.!?](?:\s|[\"'\)\]]|$)", ln)
+        for is_h, ln in cleaned_lines
+    )
+    kept_parts: list[str] = []
+    for is_h, ln in cleaned_lines:
+        # Skip short bare markdown heading lines (e.g. "### 1. Overview") when real sentences follow
+        if is_h and has_prose_after_heading and not re.search(r"[.!?][\"'\)\]]?$", ln) and len(ln.split()) <= 10:
+            continue
+        kept_parts.append(ln)
+
+    joined = " ".join(kept_parts) if kept_parts else " ".join(ln for _, ln in cleaned_lines)
+    # Also strip flattened inline markdown heading/bullet artifacts ("### 1. ", ": - ", ". - ")
+    joined = re.sub(r"(?:^|(?<=\s))#{1,6}\s*(?:\d+(?:\.\d+)*[.)]?\s*)?", "", joined)
+    joined = re.sub(r"(?:^|(?<=[.!?:]))\s*[-*\u2022]\s+", " ", joined)
+    joined = re.sub(r"\s+", " ", joined).strip()
+    if not joined:
+        return ""
+
+    # Strip trailing search-engine ellipsis so truncated tails aren't treated as complete sentences
+    joined = re.sub(r"\s*(?:\.\.\.|…)\s*$", "", joined).strip()
+    if not joined:
+        return ""
+
+    sentences = _split_sentences_preserve(joined)
+    complete_sents = [s for s in sentences if re.search(r"[.!?][\"'\)\]]?$", s)]
+
+    chosen: list[str] = []
+    for s in complete_sents:
+        candidate = (" ".join(chosen + [s])).strip()
+        if len(candidate) <= max_chars:
+            chosen.append(s)
+        else:
+            break
+
+    if chosen:
+        return " ".join(chosen)
+
+    # First sentence (or unpunctuated text) exceeds max_chars or lacks terminal punctuation
+    if complete_sents and len(complete_sents[0]) <= max_chars + 40:
+        # Try clean clause break inside max_chars, or fall back to word trim + ellipsis
+        target = complete_sents[0]
+    else:
+        target = joined
+
+    if len(target) <= max_chars:
+        if target and target[-1] not in ".!?":
+            # Look back for any complete sentence; otherwise ensure clean boundary
+            return target
+        return target
+
+    window = target[: max_chars - 1]
+    for sep in (". ", "; ", ", "):
+        idx = window.rfind(sep)
+        if idx >= int(max_chars * 0.45):
+            piece = window[: idx + (1 if sep == ". " else 0)].strip()
+            return piece if piece.endswith((".", "!", "?")) else piece + "..."
+    last_space = window.rfind(" ")
+    if last_space >= 40:
+        return window[:last_space].rstrip(" ,;:-") + "..."
+    return window.rstrip(" ,;:-") + "..."
+
+
+def source_description(source: dict[str, Any], max_chars: int = 200) -> str:
+    if _is_uploaded_source(source):
+        return ""
+    raw = str(source.get("content") or source.get("snippet") or source.get("description") or "")
+    return clean_snippet(raw, max_chars=max_chars)
 
 
 def domain_of(url: str) -> str:
@@ -490,17 +785,21 @@ def build_sources_markdown(sources: list[dict[str, Any]]) -> str:
         lines.append("No external sources were found.")
         return "\n".join(lines) + "\n"
     for i, s in enumerate(sources, start=1):
-        title = normalize_text(str(s.get("title") or s.get("filename") or f"Source {i}"))
-        url = str(s.get("url") or "")
         is_up = _is_uploaded_source(s)
+        raw_title = normalize_text(str(s.get("title") or s.get("filename") or f"Source {i}"))
+        url = "" if is_up else str(s.get("url") or "")
+        if is_up:
+            clean_name = _clean_uploaded_title(raw_title, str(s.get("filename") or ""))
+            lines.append(f"{i}. **{clean_name}** (uploaded by user)")
+            continue
         desc = source_description(s)
-        if is_up or not url:
-            label = "uploaded by user" if is_up else domain_of(url)
-            entry = f"{i}. **{title}**"
+        if not url:
+            label = domain_of(url)
+            entry = f"{i}. **{raw_title}**"
             if label:
                 entry += f" — {label}"
         else:
-            entry = f"{i}. [{title}]({url}) — {domain_of(url)}"
+            entry = f"{i}. [{raw_title}]({url}) — {domain_of(url)}"
         if desc:
             entry += f": {desc}"
         lines.append(entry)
@@ -529,11 +828,15 @@ def build_source_entries(sources: list[dict[str, Any]] | None) -> list[dict[str,
     for idx, raw in enumerate(sources or [], start=1):
         is_up = _is_uploaded_source(raw) if isinstance(raw, dict) else False
         url = "" if is_up else str(raw.get("url") or "")
+        raw_title = normalize_text(str(raw.get("title") or raw.get("filename") or f"Source {idx}"))
+        title = _clean_uploaded_title(raw_title, str(raw.get("filename") or "")) if is_up else raw_title
         item: dict[str, Any] = {
             "n": idx,
-            "title": normalize_text(str(raw.get("title") or raw.get("filename") or f"Source {idx}")),
+            "title": title,
             "url": url,
             "domain": "uploaded by user" if is_up else domain_of(url),
+            "description": "" if is_up else source_description(raw),
+            "is_uploaded": is_up,
         }
         item["year"] = _year_of(str(raw.get("pub_date") or raw.get("published") or ""))
         items.append(item)

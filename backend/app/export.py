@@ -24,13 +24,17 @@ from markdown_it import MarkdownIt
 from pypdf import PdfReader, PdfWriter
 
 from app.text import (
+    _clean_uploaded_title,
+    _is_uploaded_source,
     domain_of,
     is_college_template_report,
+    normalise_citation_markers,
     normalize_text,
     smart_title,
     source_description,
     strip_leading_title,
     strip_sources_section,
+    validate_citations,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -77,7 +81,8 @@ def _as_html(markdown: str, source_count: int) -> str:
             return ""
         return f'<sup class="cite"><a href="#source-{number}">{number}</a></sup>'
 
-    with_cites = _CITATION.sub(cite, markdown or "")
+    clean_md = normalise_citation_markers(markdown or "")
+    with_cites = _CITATION.sub(cite, clean_md)
     rendered = md.render(with_cites)
     # Strip any unsafe javascript:/data:/vbscript: hrefs from Markdown links
     return re.sub(
@@ -113,21 +118,32 @@ def _split_summary(markdown: str) -> tuple[str, str]:
 def _structured_sources(sources: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     items = []
     for index, source in enumerate(sources or [], start=1):
-        is_uploaded = bool(
-            source.get("is_uploaded")
-            or source.get("uploaded_by_user")
-            or str(source.get("domain") or "").strip().lower() == "uploaded by user"
-        )
-        url = "" if is_uploaded else _safe_http_url(source.get("url"))
-        items.append(
-            {
-                "number": index,
-                "title": normalize_text(str(source.get("title") or source.get("filename") or f"Source {index}")),
-                "url": url,
-                "domain": "uploaded by user" if is_uploaded else domain_of(url),
-                "description": source_description(source),
-            }
-        )
+        is_uploaded = _is_uploaded_source(source) if isinstance(source, dict) else False
+        raw_title = normalize_text(str(source.get("title") or source.get("filename") or f"Source {index}"))
+        if is_uploaded:
+            clean_name = _clean_uploaded_title(raw_title, str(source.get("filename") or ""))
+            items.append(
+                {
+                    "number": index,
+                    "title": clean_name,
+                    "url": "",
+                    "domain": "uploaded by user",
+                    "description": "",
+                    "is_uploaded": True,
+                }
+            )
+        else:
+            url = _safe_http_url(source.get("url"))
+            items.append(
+                {
+                    "number": index,
+                    "title": raw_title,
+                    "url": url,
+                    "domain": domain_of(url),
+                    "description": source_description(source),
+                    "is_uploaded": False,
+                }
+            )
     return items
 
 
@@ -159,6 +175,8 @@ def _meta_values(
 def _md_inline_to_reportlab(text: str, is_template: bool = False) -> str:
     if not text:
         return ""
+
+    text = normalise_citation_markers(text)
 
     # 1. Extract inline code spans (`...`) FIRST into placeholders, XML-escaping their content
     code_spans: list[str] = []
@@ -1091,6 +1109,10 @@ def _render_pdf_reportlab(
             s_num = s["number"]
             s_url = s["url"]
             s_domain = s.get("domain", "")
+            if s.get("is_uploaded"):
+                src_header = f'<b>[{s_num}]</b> {s_title} <font color="#9ca3af">(uploaded by user)</font>'
+                story.append(safe_paragraph(src_header, source_title_style))
+                continue
             s_desc = _md_inline_to_reportlab(s.get("description", ""))
 
             src_header = f"<b>[{s_num}]</b> {s_title}"
@@ -1142,6 +1164,9 @@ def markdown_to_pdf(
         )
     else:
         clean = _strip_non_template_placeholders(strip_sources_section(strip_leading_title(normalize_text(markdown))))
+        clean = normalise_citation_markers(clean)
+        if sources is not None:
+            clean = validate_citations(clean, sources)
         summary_md, body_md = _split_summary(clean)
     meta = _meta_values(title or topic, topic, report_type, structured)
 
@@ -1356,6 +1381,9 @@ def markdown_to_docx(
         summary_md, body_md = "", clean
     else:
         clean = _strip_non_template_placeholders(strip_sources_section(strip_leading_title(normalize_text(markdown))))
+        clean = normalise_citation_markers(clean)
+        if sources is not None:
+            clean = validate_citations(clean, sources)
         summary_md, body_md = _split_summary(clean)
     meta = _meta_values(title or topic, topic, report_type, structured)
 
@@ -1598,6 +1626,11 @@ def markdown_to_docx(
             document.add_heading("Sources", level=2)
         for source in structured:
             paragraph = document.add_paragraph(style="List Number")
+            if source.get("is_uploaded"):
+                paragraph.add_run(source["title"]).bold = True
+                domain_run = paragraph.add_run(" (uploaded by user)")
+                domain_run.font.color.rgb = RGBColor(0x8A, 0x8A, 0x8A)
+                continue
             if source["url"]:
                 _add_hyperlink(paragraph, source["url"], source["title"])
             else:
@@ -1634,7 +1667,8 @@ def _add_inline(paragraph: Any, text: str, is_template: bool = False) -> None:
     """Add text, safely handling code spans, bold, italic, and citations with unmatched marker safeguards."""
     from docx.shared import Pt, RGBColor
 
-    text = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1 (\2)", text or "")
+    text = normalise_citation_markers(text or "")
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1 (\2)", text)
 
     pattern = re.compile(
         r"(?P<code>`[^`\n]+`)|"
