@@ -1,16 +1,44 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   ArrowRight,
+  BookOpen,
   ChevronDown,
   ChevronUp,
+  Download,
   FileText,
   GraduationCap,
+  Info,
 } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { usePublicConfig } from "@/lib/config";
 import { saveDraft, useRequireAuth } from "@/lib/session";
-import { COLLEGE_OUTLINE_TEMPLATE } from "@/lib/collegeTemplate";
+import { COLLEGE_OUTLINE_TEMPLATE, type OutlineSection } from "@/lib/collegeTemplate";
+
+interface ChapterSummary {
+  title: string;
+  sectionCount: number;
+}
+
+function extractCollegeChapters(template: OutlineSection[]): ChapterSummary[] {
+  const chapters: ChapterSummary[] = [];
+  let current: ChapterSummary | null = null;
+
+  for (const sec of template) {
+    if (sec.level === 1) {
+      if (/^Chapter\s+\d+\b/i.test(sec.title)) {
+        current = { title: sec.title, sectionCount: 0 };
+        chapters.push(current);
+      } else {
+        current = null;
+      }
+    } else if (current && sec.level >= 2) {
+      current.sectionCount += 1;
+    }
+  }
+
+  return chapters;
+}
 
 interface ExampleEntry {
   topic: string;
@@ -66,9 +94,35 @@ export default function Examples() {
   const requireAuth = useRequireAuth();
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [sampleChaptersOpen, setSampleChaptersOpen] = useState(false);
+  const [samplePdfAvailable, setSamplePdfAvailable] = useState(false);
+
+  const chapterBreakdown = useMemo(
+    () => extractCollegeChapters(COLLEGE_OUTLINE_TEMPLATE),
+    [],
+  );
+  const totalTemplateSections = COLLEGE_OUTLINE_TEMPLATE.length;
 
   useEffect(() => {
     document.title = "Examples — CiteBolt";
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/examples/college-sample.pdf", {
+      method: "HEAD",
+      signal: controller.signal,
+    })
+      .then((res) => {
+        const contentType = (res.headers.get("content-type") || "").toLowerCase();
+        setSamplePdfAvailable(res.ok && contentType.includes("application/pdf"));
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setSamplePdfAvailable(false);
+        }
+      });
+    return () => controller.abort();
   }, []);
 
   function startWith(entry: ExampleEntry) {
@@ -249,6 +303,108 @@ export default function Examples() {
         )}
       </section>
       )}
+
+      {/* Static Sample Card: College project report (always visible, read-only) */}
+      <section className="mt-8 rounded-2xl border border-line bg-surface p-5 sm:p-7 shadow-sm space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+          <div className="min-w-0 space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-card px-2.5 py-1 font-medium text-fg">
+                <BookOpen className="h-3 w-3 text-accent" aria-hidden="true" />
+                Sample template
+              </span>
+              <span>{chapterBreakdown.length} chapters</span>
+              <span aria-hidden="true">·</span>
+              <span>{totalTemplateSections} sections</span>
+            </div>
+            <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-fg">
+              College project report (110-section template)
+            </h2>
+            <p className="max-w-[720px] text-sm leading-relaxed text-muted">
+              Structured academic project documentation with front matter, eleven technical chapters,
+              IEEE-formatted references, and appendices. Designed for multi-stage synthesis from project
+              specifications and formatted for A4 academic binding.
+            </p>
+          </div>
+
+          {samplePdfAvailable && (
+            <a
+              href="/examples/college-sample.pdf"
+              download="college-sample.pdf"
+              className="inline-flex h-[42px] shrink-0 items-center justify-center gap-2 rounded-lg border border-line bg-card px-4 text-sm font-medium text-fg shadow-sm transition hover:border-line-strong hover:bg-surface-hover"
+            >
+              <Download className="h-4 w-4 text-accent" aria-hidden="true" />
+              <span>Download sample PDF</span>
+            </a>
+          )}
+        </div>
+
+        {/* Generic sample excerpt */}
+        <div className="rounded-xl border border-line bg-card/60 p-4 space-y-2.5 text-xs leading-relaxed text-muted">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-muted">
+            Sample Excerpt
+          </div>
+          <div>
+            <p className="font-semibold text-fg">1.1 Overview of the Domain</p>
+            <p className="mt-0.5">
+              Automated research systems combine web retrieval, structured evidence extraction, and
+              section-level technical writing while tracking every claim back to verified sources.
+            </p>
+          </div>
+          <div>
+            <p className="font-semibold text-fg">4.2 System Architecture</p>
+            <p className="mt-0.5">
+              A decoupled backend coordinates research, analysis, and synthesis workers while
+              streaming progress events to the browser over authenticated API endpoints.
+            </p>
+          </div>
+        </div>
+
+        {/* Collapsible chapter list derived dynamically from COLLEGE_OUTLINE_TEMPLATE */}
+        <div className="border-t border-line pt-4">
+          <button
+            type="button"
+            aria-expanded={sampleChaptersOpen}
+            onClick={() => setSampleChaptersOpen((open) => !open)}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent hover:underline"
+          >
+            {sampleChaptersOpen ? (
+              <ChevronUp className="h-4 w-4" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="h-4 w-4" aria-hidden="true" />
+            )}
+            <span>
+              {sampleChaptersOpen
+                ? "Hide chapter list"
+                : `Show chapter list (${chapterBreakdown.length} chapters)`}
+            </span>
+          </button>
+
+          {sampleChaptersOpen && (
+            <ul className="mt-3 grid gap-2 sm:grid-cols-2 rounded-xl border border-line bg-bg p-3.5 text-xs">
+              {chapterBreakdown.map((ch) => (
+                <li
+                  key={ch.title}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-line/60 bg-surface px-3 py-2 min-w-0"
+                >
+                  <span className="truncate font-medium text-fg">{ch.title}</span>
+                  <span className="shrink-0 font-mono text-[11px] text-muted">
+                    {ch.sectionCount} {ch.sectionCount === 1 ? "section" : "sections"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {/* Public demo quota note */}
+        <div className="flex items-start gap-2.5 rounded-xl border border-line bg-bg/70 px-3.5 py-3 text-xs leading-relaxed text-muted">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
+          <p>
+            This mode is not available on the public demo because it uses a large share of the daily AI quota. It runs on a local installation.
+          </p>
+        </div>
+      </section>
 
       <div className="mt-12">
         <h2 className="text-lg font-bold tracking-tight text-fg">General Research Topics</h2>

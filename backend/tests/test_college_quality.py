@@ -5614,6 +5614,34 @@ Numbered deployment steps:
                 )
                 self.assertEqual(evil_res.status_code, 403)
 
+    def test_examples_page_college_sample_card_contract(self):
+        """Verify Examples.tsx renders static 110-section college sample card reading from COLLEGE_OUTLINE_TEMPLATE, checks PDF availability cleanly, and stays CSP-compliant."""
+        from pathlib import Path
+        import re
+
+        root = Path(__file__).resolve().parent.parent.parent
+        examples_tsx = (root / "src" / "pages" / "Examples.tsx").read_text(encoding="utf-8")
+        college_ts = (root / "src" / "lib" / "collegeTemplate.ts").read_text(encoding="utf-8")
+
+        self.assertIn("College project report (110-section template)", examples_tsx)
+        self.assertIn("extractCollegeChapters(COLLEGE_OUTLINE_TEMPLATE)", examples_tsx)
+        self.assertIn("COLLEGE_OUTLINE_TEMPLATE.length", examples_tsx)
+        self.assertIn("This mode is not available on the public demo because it uses a large share of the daily AI quota. It runs on a local installation.", examples_tsx)
+        self.assertIn("/examples/college-sample.pdf", examples_tsx)
+        self.assertIn('contentType.includes("application/pdf")', examples_tsx)
+        self.assertIn("Download sample PDF", examples_tsx)
+
+        # Ensure COLLEGE_OUTLINE_TEMPLATE still has 11 chapters and 110 entries
+        chapters = re.findall(r'title:\s*"(Chapter\s+\d+[^"]*)"', college_ts)
+        self.assertEqual(len(chapters), 11)
+        sections = re.findall(r"\{\s*level:\s*[123]\s*,", college_ts)
+        self.assertEqual(len(sections), 110)
+
+        # CSP & no external/inline assets in Examples.tsx
+        self.assertNotIn("<iframe", examples_tsx.lower())
+        self.assertNotIn("<script", examples_tsx.lower())
+        self.assertNotRegex(examples_tsx, r"https?://")
+
 
 if __name__ == "__main__":
     unittest.main()
